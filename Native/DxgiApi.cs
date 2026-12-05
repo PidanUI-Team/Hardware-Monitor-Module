@@ -6,7 +6,7 @@ namespace MonitorModule.Native;
 // GPU 占用率（PDH 实例 luid）与 GPU 名称需要同一套适配器顺序；PDH 实例名中的
 // luid_ 与 DXGI AdapterLuid 一一对应，因此用 DXGI 作为唯一的适配器目录来源。
 // COM 通过 vtable 指针手动调用，不引入额外的互操作程序集。
-internal static unsafe class DxgiApi
+internal static unsafe partial class DxgiApi
 {
     public const uint AdapterFlagSoftware = 2;
 
@@ -39,16 +39,20 @@ internal static unsafe class DxgiApi
     // IDXGIFactory1 的接口 ID。
     private static readonly Guid Factory1Iid = new("770aae78-f26f-4dba-a829-253c83d1b387");
 
-    // riid 用裸指针显式传递：in/ref Guid 在部分运行时版本下会被按值编组，
-    // 导致 native 侧读到垃圾 GUID 而返回 E_NOINTERFACE。
-    [DllImport("dxgi.dll", EntryPoint = "CreateDXGIFactory1", PreserveSig = true)]
-    private static extern int CreateDXGIFactory1(nint riid, out nint factory);
+    // riid 与 ppFactory 都用裸指针显式传递：之前 in/ref Guid 在部分运行时版本下
+    // 会被按值编组，导致 native 侧读到垃圾 GUID 而返回 E_NOINTERFACE；指针语义
+    // 完全由调用方掌控，不存在编组歧义。返回 int 等效 PreserveSig。
+    [LibraryImport("dxgi.dll", EntryPoint = "CreateDXGIFactory1")]
+    private static partial int CreateDXGIFactory1(Guid* riid, nint* ppFactory);
 
     internal static int CreateFactory1(out nint factory)
     {
         // 局部变量的地址在 P/Invoke 过程中稳定，无需 fixed。
         Guid iid = Factory1Iid;
-        return CreateDXGIFactory1(new nint(&iid), out factory);
+        nint pFactory = nint.Zero;
+        int hr = CreateDXGIFactory1(&iid, &pFactory);
+        factory = pFactory;
+        return hr;
     }
 
     internal static int EnumAdapters1(nint factory, uint index, out nint adapter)
@@ -95,12 +99,9 @@ internal static unsafe class DxgiApi
     {
         lock (_catalogGate)
         {
-            if (_cachedAdapters is null)
-            {
-                _cachedAdapters = TryGetHardwareAdapters(out List<(ulong Luid, string Description)> adapters)
+            _cachedAdapters ??= TryGetHardwareAdapters(out List<(ulong Luid, string Description)> adapters)
                     ? adapters
                     : [];
-            }
 
             return _cachedAdapters;
         }
