@@ -60,18 +60,34 @@ public sealed class DeviceInfoService : IDeviceInfoService
             List<(string Name, long Vram)> adapters = [];
             foreach (string name in root.GetSubKeyNames())
             {
-                using RegistryKey? key = root.OpenSubKey(name);
-                if (key is null)
+                // 设备实例键是纯数字（0000、0001…）；Properties / Configuration 等
+                // 管理键直接跳过，其中部分键（如 Configuration）非管理员无权读取。
+                if (!uint.TryParse(name, out _))
                 {
                     continue;
                 }
 
-                if (key.GetValue("DriverDesc") is not string desc || string.IsNullOrWhiteSpace(desc))
+                // 逐键容错：单个键打开或读取失败（权限不足 / 被并发删除）只跳过该键，
+                // 不能让整个枚举落入外层 catch 返回空集合。
+                RegistryKey? key = null;
+                try
                 {
-                    continue;
+                    key = root.OpenSubKey(name);
+                    if (key is not null
+                        && key.GetValue("DriverDesc") is string desc
+                        && !string.IsNullOrWhiteSpace(desc))
+                    {
+                        adapters.Add((desc, ReadVramBytes(key)));
+                    }
                 }
-
-                adapters.Add((desc, ReadVramBytes(key)));
+                catch
+                {
+                    // 忽略该键，继续枚举其余显卡。
+                }
+                finally
+                {
+                    key?.Dispose();
+                }
             }
 
             // 显存最大的排最前，核显 + 独显机型独显优先；显存信息缺失（按 0 计）的

@@ -35,11 +35,11 @@ CPU / GPU 型号名是静态信息，不放在每秒一次的采样快照里，�
 ```csharp
 using MonitorModule;
 
-using IDeviceInfoService info = new DeviceInfoService();
+IDeviceInfoService info = new DeviceInfoService();
 Console.WriteLine($"{info.CpuName} · {string.Join(" / ", info.GpuNames)}");
 ```
 
-首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`，读取失败回退为 `"unknown"`；GPU 枚举显卡类驱动项的所有 `DriverDesc`，显存最大者排最前（核显 + 独显机型独显优先），显存信息缺失的保持枚举顺序排在末尾，枚举失败返回空集合。显存大小同时识别 REG_QWORD、REG_BINARY（8/4 字节小端）与 REG_DWORD 三种存储形态。
+首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`，读取失败回退为 `"unknown"`；GPU 枚举显卡类驱动项的数字设备实例键（`0000`、`0001`…），逐键容错读取 `DriverDesc`——管理键（`Configuration` 等）非管理员无权访问，单个键失败只跳过、不会让整体返回空集合。所有型号按显存降序排列（核显 + 独显机型独显优先），显存信息缺失的保持枚举顺序排在末尾，全部失败返回空集合。显存大小同时识别 REG_QWORD、REG_BINARY（8/4 字节小端）与 REG_DWORD 三种存储形态。
 
 ## 调用方法
 
