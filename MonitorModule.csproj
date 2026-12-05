@@ -11,6 +11,7 @@
 	<AssemblyTitle>Hardware Monitor Module</AssemblyTitle>
 	<AssemblyVersion>1.0.0.2</AssemblyVersion>
 	<Company>PidanUI Team</Company>
+	<Copyright>2026 PidanUI Team</Copyright>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
