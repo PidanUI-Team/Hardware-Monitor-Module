@@ -10,6 +10,9 @@ internal static unsafe partial class DxgiApi
 {
     public const uint AdapterFlagSoftware = 2;
 
+    // 空指针防护用的返回码：句柄/虚表/函数指针无效时不解引用，直接报错。
+    private const int EPointer = unchecked((int)0x80004003);
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct Luid
     {
@@ -57,8 +60,24 @@ internal static unsafe partial class DxgiApi
 
     internal static int EnumAdapters1(nint factory, uint index, out nint adapter)
     {
+        adapter = nint.Zero;
+        if (factory == nint.Zero)
+        {
+            return EPointer;
+        }
+
         nint vtbl = *(nint*)factory;
+        if (vtbl == nint.Zero)
+        {
+            return EPointer;
+        }
+
         var fn = (delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)(*(nint**)(vtbl + 12 * sizeof(nint*)));
+        if (fn == null)
+        {
+            return EPointer;
+        }
+
         fixed (nint* pAdapter = &adapter)
         {
             return fn(factory, index, pAdapter);
@@ -67,27 +86,66 @@ internal static unsafe partial class DxgiApi
 
     internal static int GetDesc1(nint adapter, out AdapterDesc1 desc)
     {
+        desc = default;
+        if (adapter == nint.Zero)
+        {
+            return EPointer;
+        }
+
         nint vtbl = *(nint*)adapter;
+        if (vtbl == nint.Zero)
+        {
+            return EPointer;
+        }
+
         var fn = (delegate* unmanaged[Stdcall]<nint, AdapterDesc1*, int>)(*(nint**)(vtbl + 10 * sizeof(nint*)));
+        if (fn == null)
+        {
+            return EPointer;
+        }
+
         fixed (AdapterDesc1* pDesc = &desc)
         {
             return fn(adapter, pDesc);
         }
     }
 
-    /// <summary>读取适配器描述字符串；Description 是 fixed buffer，需要在引用上取指针。</summary>
+    /// <summary>读取适配器描述字符串；Description 是 fixed buffer，需要在引用上取指针。
+    /// 终止符只在 128 字符内查找，native 数据异常时也绝不越界读。</summary>
     internal static string ReadDescription(ref AdapterDesc1 desc)
     {
         fixed (char* p = desc.Description)
         {
-            return new string(p);
+            int length = 0;
+            while (length < AdapterDesc1.DescriptionLength && p[length] != '\0')
+            {
+                length++;
+            }
+
+            return new string(p, 0, length);
         }
     }
 
     internal static void Release(nint comObject)
     {
+        // 释放路径是防御重点：零句柄/损坏句柄直接忽略，绝不解引用。
+        if (comObject == nint.Zero)
+        {
+            return;
+        }
+
         nint vtbl = *(nint*)comObject;
+        if (vtbl == nint.Zero)
+        {
+            return;
+        }
+
         var fn = (delegate* unmanaged[Stdcall]<nint, uint>)(*(nint**)(vtbl + 2 * sizeof(nint*)));
+        if (fn == null)
+        {
+            return;
+        }
+
         _ = fn(comObject);
     }
 

@@ -4,8 +4,8 @@ using System.Runtime.InteropServices;
 namespace MonitorModule.Native;
 
 // ==== GPU 利用率（PDH） ====
-// 常规调用用 LibraryImport；只有取格式化数组的函数保留 DllImport：
-// 它是两段式变长缓冲，源生成器不支持 SizeParamIndex 与运行时长度数组。
+// 全部使用 LibraryImport 源生成：byte[] 是 blittable，生成器直接钉住数组传指针，
+// 零运行时编组；变长缓冲由调用方两段式分配，与源生成不冲突。
 internal static partial class PdhApi
 {
     [LibraryImport("pdh.dll", EntryPoint = "PdhOpenQueryW", StringMarshalling = StringMarshalling.Utf16)]
@@ -24,18 +24,17 @@ internal static partial class PdhApi
     [UnmanagedCallConv(CallConvs = [typeof(CallConvStdcall)])]
     internal static partial int CollectQueryData(nint query);
 
-    // ==== 为什么这里保留 DllImport ====
-    // SYSLIB1054 建议改用 LibraryImport，但源生成器不支持用 SizeParamIndex 指向的
-    // 运行时变长缓冲；这个函数必须靠两段式调用分配 byte[]，所以无法迁移。
-#pragma warning disable SYSLIB1054
-    [DllImport("pdh.dll", EntryPoint = "PdhGetFormattedCounterArrayW", CharSet = CharSet.Unicode)]
-    internal static extern int GetFormattedCounterArray(
+    // 两段式变长缓冲：先传 null 探测所需长度，再传实缓冲取数据。
+    // byte[] 是 blittable，源生成器钉住数组直传指针；传 null 时即传 NULL，
+    // 不经过任何运行时反射封送。
+    [LibraryImport("pdh.dll", EntryPoint = "PdhGetFormattedCounterArrayW")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvStdcall)])]
+    internal static partial int GetFormattedCounterArray(
         nint counter,
         uint format,
         ref uint bufferSize,
         out uint itemCount,
-        [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] byte[]? buffer);
-#pragma warning restore SYSLIB1054
+        byte[]? buffer);
 
     // CStatus 在数据联合之前，8 字节对齐使联合从偏移 8 开始，整体 16 字节。
     [StructLayout(LayoutKind.Explicit, Size = 16)]

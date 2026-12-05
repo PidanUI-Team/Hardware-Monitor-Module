@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 
 namespace MonitorModule.Native;
 
@@ -62,7 +61,7 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
     /// </summary>
     public IReadOnlyList<double?> TryGetUtilizations()
     {
-        if (_counter == 0)
+        if (_counter == 0 || _query == 0)
         {
             return [];
         }
@@ -77,6 +76,13 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
             uint size = 0;
             int rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out uint count, null);
             if (rc != 0 && size == 0)
+            {
+                return [];
+            }
+
+            // 分配上限防御：native 返回异常超大值时直接放弃，避免误分配大内存。
+            const uint maxBufferBytes = 16 * 1024 * 1024;
+            if (size > maxBufferBytes)
             {
                 return [];
             }
@@ -122,9 +128,14 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
             end++;
         }
 
-        return end > lowStart
-            && uint.TryParse(name[lowStart..end], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint low)
-            && (luid = ((ulong)high << 32) | low) >= 0;
+        if (end <= lowStart
+            || !uint.TryParse(name[lowStart..end], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint low))
+        {
+            return false;
+        }
+
+        luid = ((ulong)high << 32) | low;
+        return true;
     }
 
     private static double?[] Parse(byte[] buffer, uint count)
@@ -136,8 +147,16 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         var hasData = new Dictionary<ulong, bool>();
 
         // ==== 解析 PDH 数组 ====
+        // 形状校验：条目数与缓冲区长度必须自洽，防止 native 异常返回导致的越界读。
+        if (catalog.Count == 0 || count == 0
+            || (nuint)count * (nuint)sizeof(PdhApi.PdhFmtCounterValueItem) > (nuint)buffer.Length)
+        {
+            return [];
+        }
+
         fixed (byte* raw = buffer)
         {
+            byte* bufferEnd = raw + buffer.Length;
             PdhApi.PdhFmtCounterValueItem* items = (PdhApi.PdhFmtCounterValueItem*)raw;
             for (int i = 0; i < count; i++)
             {
@@ -153,7 +172,15 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                     continue;
                 }
 
-                string name = Marshal.PtrToStringUni(item.Name) ?? string.Empty;
+                // 野指针防护：Name 应指向缓冲区内部的实例名字符串，
+                // 零指针或越界指针一律丢弃，绝不碰缓冲区以外的内存。
+                if (item.Name == nint.Zero || (byte*)item.Name < raw || (byte*)item.Name >= bufferEnd)
+                {
+                    continue;
+                }
+
+                // 有界读取：在缓冲区内查找终止符，未找到则视为无效数据。
+                string name = ReadBoundedUnicode((byte*)item.Name, bufferEnd) ?? string.Empty;
                 if (!TryParseLuid(name, out ulong luid))
                 {
                     continue;
@@ -201,6 +228,28 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         }
 
         return result;
+    }
+
+    /// <summary>在 [start, end) 范围内读取以 '\0' 结尾的 UTF-16 字符串；
+    /// 终止符缺失或指针未对齐时返回 null，保证不越界。</summary>
+    private static unsafe string? ReadBoundedUnicode(byte* start, byte* end)
+    {
+        if (end - start < sizeof(char) || (nint)start % sizeof(char) != 0)
+        {
+            return null;
+        }
+
+        char* p = (char*)start;
+        char* last = (char*)end;
+        for (char* q = p; q < last; q++)
+        {
+            if (*q == '\0')
+            {
+                return new string(p, 0, (int)(q - p));
+            }
+        }
+
+        return null;
     }
 
     private void DisposeCore()

@@ -135,7 +135,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 程序集版本与平台声明 |
 
-系统 API 默认使用源生成的 `[LibraryImport]`；只有 `PdhGetFormattedCounterArrayW` 因需要两段式变长缓冲保留 `[DllImport]`。
+系统 API 全部使用源生成的 `[LibraryImport]`（`byte[]` 缓冲为 blittable，生成器钉住数组直传指针，零运行时编组）。互操作层带防御性校验：COM 句柄/虚表/函数指针非空才调用、PDH 返回缓冲做形状与分配上限校验、实例名指针限界内读取。
 
 ## 已知限制
 
