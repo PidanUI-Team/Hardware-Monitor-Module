@@ -26,7 +26,7 @@ internal static partial class PdhApi
 
     // 两段式变长缓冲：先传 null 探测所需长度，再传实缓冲取数据。
     // byte[] 是 blittable，源生成器钉住数组直传指针；传 null 时即传 NULL，
-    // 不经过任何运行时反射封送。
+    // 不经过任何运行时反射封送。native 只写不读，显式 [Out] 固化数据方向。
     [LibraryImport("pdh.dll", EntryPoint = "PdhGetFormattedCounterArrayW")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvStdcall)])]
     internal static partial int GetFormattedCounterArray(
@@ -34,7 +34,7 @@ internal static partial class PdhApi
         uint format,
         ref uint bufferSize,
         out uint itemCount,
-        byte[]? buffer);
+        [Out] byte[]? buffer);
 
     // CStatus 在数据联合之前，8 字节对齐使联合从偏移 8 开始，整体 16 字节。
     [StructLayout(LayoutKind.Explicit, Size = 16)]
