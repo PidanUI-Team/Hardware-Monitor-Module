@@ -1,6 +1,6 @@
 # MonitorModule · 通用硬件监控模块
 
-一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 名称仅在初始化时从注册表**读取**，名称或读取失败时回退为 `CPU` / `GPU`。
+一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 型号名属于静态信息，不随采样快照推送，需要时通过 `IDeviceInfoService` 单独获取。
 
 - 目标框架：`net10.0-windows`，C# 14
 - 依赖：仅 .NET 基础类库与系统 DLL（`kernel32.dll` / `pdh.dll`），**零 NuGet 依赖**
@@ -23,11 +23,23 @@
 | `IsCharging` | `bool` | 是否接通电源 | `GetSystemPowerStatus` |
 | `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
 | `Uptime` | `TimeSpan` | **系统**开机时长（非进程运行时长） | `Environment.TickCount64` |
-| `CpuName` / `GpuName` | `string` | 初始化时读取的硬件名称 | 注册表，失败回退默认值 |
 
 GPU 利用率按引擎类型跨进程求和后取最大值，与任务管理器口径接近；**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才刷新一次，其余帧 `GpuUsage` 为 `null`；调用方需要自行保留上一个有效值，或在 `null` 时显示占位符。
 
 `MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
+
+## 硬件型号名称
+
+CPU / GPU 型号名是静态信息，不放在每秒一次的采样快照里，通过 `IDeviceInfoService` 单独获取：
+
+```csharp
+using MonitorModule;
+
+using IDeviceInfoService info = new DeviceInfoService();
+Console.WriteLine($"{info.CpuName} · {info.GpuName}");
+```
+
+首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`；GPU 枚举显卡类驱动项，取显存最大者的 `DriverDesc`。读取失败时分别回退为 `CPU` / `GPU`。
 
 ## 调用方法
 

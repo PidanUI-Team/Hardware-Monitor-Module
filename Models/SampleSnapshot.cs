@@ -11,9 +11,7 @@ public sealed record SampleSnapshot(
     bool IsCharging,
     double NetworkDownloadBytesPerSecond,
     double NetworkUploadBytesPerSecond,
-    TimeSpan Uptime,
-    string CpuName,
-    string GpuName);
+    TimeSpan Uptime);
 
 /// <summary>采样更新事件参数。</summary>
 public sealed class SampleUpdatedEventArgs(SampleSnapshot snapshot) : EventArgs

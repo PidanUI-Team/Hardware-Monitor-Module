@@ -17,8 +17,6 @@ public sealed class SamplingService : ISamplingService
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _collectGate = new(1, 1);
     private readonly PdhGpuProbe _gpuProbe = new();
-    private readonly string _cpuName;
-    private readonly string _gpuName;
 
     private SampleSnapshot? _last;
     private CancellationTokenSource? _cts;
@@ -31,9 +29,6 @@ public sealed class SamplingService : ISamplingService
 
     public SamplingService()
     {
-        _cpuName = ReadCpuName();
-        _gpuName = ReadGpuName();
-
         // 首帧先取一次快照，界面初始化时无需等待定时器首拍。
         try
         {
@@ -232,9 +227,7 @@ public sealed class SamplingService : ISamplingService
                 charging,
                 down,
                 up,
-                TimeSpan.FromMilliseconds(Environment.TickCount64),
-                _cpuName,
-                _gpuName);
+                TimeSpan.FromMilliseconds(Environment.TickCount64));
         }
         finally
         {
@@ -348,63 +341,6 @@ public sealed class SamplingService : ISamplingService
         catch
         {
             return (0, 0);
-        }
-    }
-
-    private static string ReadCpuName()
-    {
-        try
-        {
-            using Microsoft.Win32.RegistryKey? key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-                @"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-            return key?.GetValue("ProcessorNameString") as string ?? "CPU";
-        }
-        catch
-        {
-            return "CPU";
-        }
-    }
-
-    private static string ReadGpuName()
-    {
-        try
-        {
-            const string path = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-            using Microsoft.Win32.RegistryKey? root = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(path);
-            if (root is null)
-            {
-                return "GPU";
-            }
-
-            string? best = null;
-            long bestMemory = -1;
-            foreach (string name in root.GetSubKeyNames())
-            {
-                using Microsoft.Win32.RegistryKey? key = root.OpenSubKey(name);
-                if (key is null)
-                {
-                    continue;
-                }
-
-                string? desc = key.GetValue("DriverDesc") as string;
-                if (string.IsNullOrWhiteSpace(desc))
-                {
-                    continue;
-                }
-
-                long memory = key.GetValue("HardwareInformation.qwMemorySize") is long value ? value : 0;
-                if (memory >= bestMemory)
-                {
-                    bestMemory = memory;
-                    best = desc;
-                }
-            }
-
-            return best ?? "GPU";
-        }
-        catch
-        {
-            return "GPU";
         }
     }
 }
