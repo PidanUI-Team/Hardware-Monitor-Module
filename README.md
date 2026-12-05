@@ -1,0 +1,135 @@
+# MonitorModule · 通用硬件监控模块
+
+一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 名称仅在初始化时从注册表**读取**，名称或读取失败时回退为 `CPU` / `GPU`。
+
+- 目标框架：`net10.0-windows`，C# 14
+- 依赖：仅 .NET 基础类库与系统 DLL（`kernel32.dll` / `pdh.dll`），**零 NuGet 依赖**
+- 平台：仅 Windows，类型标注 `[SupportedOSPlatform("windows")]`；当前在 x64 上验证
+- 版本：在 `AssemblyInfo.cs` 中集中维护；csproj 已关闭 SDK 版本属性自动生成
+
+## 提供的指标
+
+`SampleSnapshot` 是一次采样的不可变记录，事件推送与主动拉取共用同一类型。
+
+| 字段 | 类型 | 口径 | 数据来源 |
+| --- | --- | --- | --- |
+| `CpuUsage` | `double` | 0~1 | `GetSystemTimes` 两次采样差分 |
+| `MemoryUsage` | `double` | 0~1 | `GlobalMemoryStatusEx`，物理内存占用率 |
+| `DiskUsage` | `double` | 0~1 | `DriveInfo` 汇总所有固定磁盘的容量与可用空间 |
+| `GpuUsage` | `double?` | 0~1，不可用时为 `null` | PDH `\GPU Engine(*)\Utilization Percentage` |
+| `NetworkBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 收发字节差分，回绕按 0 处理 |
+| `BatteryPercent` | `float?` | 0~100，台式机为 `null` | `GetSystemPowerStatus` |
+| `IsCharging` | `bool` | 是否接通电源 | `GetSystemPowerStatus` |
+| `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
+| `Uptime` | `TimeSpan` | **系统**开机时长（非进程运行时长） | `Environment.TickCount64` |
+| `CpuName` / `GpuName` | `string` | 初始化时读取的硬件名称 | 注册表，失败回退默认值 |
+
+GPU 利用率按引擎类型跨进程求和后取最大值，与任务管理器口径接近；**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才刷新一次，其余帧 `GpuUsage` 为 `null`；调用方需要自行保留上一个有效值，或在 `null` 时显示占位符。
+
+`MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
+
+## 调用方法
+
+### 1. 引用项目
+
+在调用方 csproj 中加入项目引用：
+
+```xml
+<ItemGroup>
+  <ProjectReference Include="..\MonitorModule\MonitorModule.csproj" />
+</ItemGroup>
+```
+
+或使用命令行：
+
+```bash
+dotnet add reference ../MonitorModule/MonitorModule.csproj
+```
+
+### 2. 事件订阅（推荐）
+
+```csharp
+using MonitorModule;
+
+using ISamplingService sampling = new SamplingService();
+
+sampling.SampleUpdated += (_, e) =>
+{
+    var s = e.Snapshot;
+    Console.WriteLine($"CPU {s.CpuUsage:P0} · 内存 {s.MemoryUsage:P0} · 网速 {s.NetworkBytesPerSecond / 1024:0} KB/s");
+};
+sampling.MonitorFaulted += (_, e) =>
+    Console.Error.WriteLine($"[{e.Source}] {e.Exception.Message}");
+
+sampling.Interval = TimeSpan.FromSeconds(2); // 有效范围 1~5 秒，超出钳到 1 秒
+sampling.Start();                            // 幂等，重复调用无副作用
+
+// ... 应用运行期间保持采样对象存活 ...
+
+sampling.Stop();
+```
+
+`SampleUpdated` 与 `MonitorFaulted` 都在后台线程触发。WPF / WinForms 调用方必须切回 UI 线程（如 `Dispatcher.InvokeAsync` / `BeginInvoke`）后再更新控件。
+
+### 3. 主动拉取
+
+```csharp
+using MonitorModule;
+using MonitorModule.Models;
+
+using var sampling = new SamplingService();
+
+SampleSnapshot first = sampling.GetSnapshot();  // 读缓存，不采集、不发事件
+SampleSnapshot fresh = sampling.CollectOnce();  // 同步采集一次，更新缓存但不发事件
+
+Console.WriteLine(Format(fresh));
+
+static string Format(SampleSnapshot s) =>
+    $"CPU {s.CpuUsage:P0} · GPU {(s.GpuUsage is { } g ? g.ToString("P0") : "—")}";
+```
+
+构造函数会先同步采一帧填充缓存，因此正常情况下 `GetSnapshot()` 不会为空；若首帧采集全部失败，它会抛出 `InvalidOperationException`，调用方应做好兜底。
+
+### 4. 依赖注入
+
+模块本身不强制任何容器，但可以透明地交给 DI 管理。本仓库的 WPF 应用即采用单例注册：
+
+```csharp
+services.AddSingleton<ISamplingService, SamplingService>();
+```
+
+随后在启动阶段调用 `Start()`，退出阶段调用 `Stop()` / `Dispose()`。建议整个进程只保留**一个** `SamplingService` 实例：CPU 与网速都是差分值，多实例各自推进计数器会互相干扰。
+
+## 行为约定
+
+- **三种入口共用一条采集路径**：`SampleUpdated`、`GetSnapshot()`、`CollectOnce()` 最终都走同一个 `CollectCore()`，内部用信号量防重入，避免 PDH 查询与差分状态被并发推进。
+- **周期**：默认 1 秒；`Interval` 接受 1~5 秒，超出范围钳到 1 秒。修改周期时若服务正在运行，会先停旧定时器再启新定时器。
+- **容错**：单拍失败只触发 `MonitorFaulted`，不影响后续采样；各指标读取失败时降级为 `0` 或 `null`，不弹窗、不中断进程。
+- **生命周期**：`Start()` 幂等；`Stop()` 在未启动时安全；`Dispose()` 会停止后台任务并释放 PDH 查询句柄，服务停止后不再读取计数器。
+- **不持久化**：模块不写任何配置文件，刷新频率等设置由调用方自行保存。
+
+## 目录结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `ISamplingService.cs` | 对外契约：事件、周期、拉取接口、生命周期 |
+| `SamplingService.cs` | 采样实现：后台定时器、唯一采集核心、各指标读取 |
+| `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
+| `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
+| `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
+| `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与解析 |
+| `AssemblyInfo.cs` | 程序集版本与平台声明 |
+
+系统 API 默认使用源生成的 `[LibraryImport]`；只有 `PdhGetFormattedCounterArrayW` 因需要两段式变长缓冲保留 `[DllImport]`。
+
+## 已知限制
+
+- 仅支持 Windows；未在 ARM64 上验证。
+- 磁盘 / 网络为汇总值：不区分单块磁盘、单张网卡；网络只统计 IPv4 字节数（排除回环网卡），不含 IPv6。
+- GPU 只有总利用率，不提供温度、显存占用或单进程细分。
+- PDH `GPU Engine` 计数器缺失时静默降级为 `null`，调用方需显示为“—”。
+- 默认按 1~5 秒采样；更短的周期需要自行修改 `Interval` 的钳制范围。
+
+## 许可证
+
+本项目基于 MIT License 开源，可自由使用、修改与分发。

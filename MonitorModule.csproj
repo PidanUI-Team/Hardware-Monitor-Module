@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>MonitorModule</RootNamespace>
+    <AssemblyName>MonitorModule</AssemblyName>
+
+    <!-- 版本由 AssemblyInfo.cs 手写维护；通配符版本需要关闭确定性构建。 -->
+    <Deterministic>false</Deterministic>
+    <GenerateAssemblyVersionAttribute>false</GenerateAssemblyVersionAttribute>
+    <GenerateAssemblyFileVersionAttribute>false</GenerateAssemblyFileVersionAttribute>
+    <!-- 1.0.* 是有意使用的通配符版本，CS7035 只是格式建议。 -->
+    <NoWarn>$(NoWarn);CS7035</NoWarn>
+  </PropertyGroup>
+
+</Project>
