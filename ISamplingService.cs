@@ -11,7 +11,7 @@ public interface ISamplingService : IDisposable
     event EventHandler<SampleUpdatedEventArgs>? SampleUpdated;
     event EventHandler<MonitorFaultedEventArgs>? MonitorFaulted;
 
-    /// <summary>采样周期，仅支持 1/2/5 秒，不持久化。</summary>
+    /// <summary>采样周期，支持 1~5 秒内任意值，超出范围钳到 1 秒；不持久化。</summary>
     TimeSpan Interval { get; set; }
 
     /// <summary>读取最近一次缓存，不触发采集、不触发事件。</summary>

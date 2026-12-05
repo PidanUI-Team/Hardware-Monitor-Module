@@ -15,16 +15,16 @@
 | --- | --- | --- | --- |
 | `CpuUsage` | `double` | 0~1 | `GetSystemTimes` 两次采样差分 |
 | `MemoryUsage` | `double` | 0~1 | `GlobalMemoryStatusEx`，物理内存占用率 |
-| `DiskUsage` | `double` | 0~1 | `DriveInfo` 汇总所有固定磁盘的容量与可用空间 |
+| `DiskUsage` | `double` | 0~1 | `DriveInfo` 汇总所有固定磁盘的容量与 `TotalFreeSpace` 空闲空间（不受用户配额影响） |
 | `GpuUsage` | `double?` | 0~1，不可用时为 `null` | PDH `\GPU Engine(*)\Utilization Percentage` |
-| `NetworkDownloadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 接收字节差分，回绕按 0 处理 |
-| `NetworkUploadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 发送字节差分，回绕按 0 处理 |
+| `NetworkDownloadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 接收字节差分，除以两次采样实际耗时，回绕按 0 处理 |
+| `NetworkUploadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 发送字节差分，除以两次采样实际耗时，回绕按 0 处理 |
 | `BatteryPercent` | `float?` | 0~100，台式机为 `null` | `GetSystemPowerStatus` |
 | `IsCharging` | `bool` | 是否接通电源 | `GetSystemPowerStatus` |
 | `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
 | `Uptime` | `TimeSpan` | **系统**开机时长（非进程运行时长） | `Environment.TickCount64` |
 
-GPU 利用率按引擎类型跨进程求和后取最大值，与任务管理器口径接近；**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才刷新一次，其余帧 `GpuUsage` 为 `null`；调用方需要自行保留上一个有效值，或在 `null` 时显示占位符。
+GPU 利用率按引擎类型跨进程求和后取最大值，与任务管理器口径接近；**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才刷新一次，其余帧 `GpuUsage` 为 `null`；拿到了数据但全部进程都是 0% 时返回 `0`，与计数器缺失（`null`）不同，空闲时不会再显示为无数据。调用方需要自行保留上一个有效值，或在 `null` 时显示占位符。
 
 `MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
 
@@ -36,10 +36,10 @@ CPU / GPU 型号名是静态信息，不放在每秒一次的采样快照里，�
 using MonitorModule;
 
 using IDeviceInfoService info = new DeviceInfoService();
-Console.WriteLine($"{info.CpuName} · {info.GpuName}");
+Console.WriteLine($"{info.CpuName} · {string.Join(" / ", info.GpuNames)}");
 ```
 
-首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`；GPU 枚举显卡类驱动项，取显存最大者的 `DriverDesc`。读取失败时分别回退为 `CPU` / `GPU`。
+首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`，读取失败回退为 `"unknown"`；GPU 枚举显卡类驱动项的所有 `DriverDesc`，显存最大者排最前（核显 + 独显机型独显优先），显存信息缺失的保持枚举顺序排在末尾，枚举失败返回空集合。显存大小同时识别 REG_QWORD、REG_BINARY（8/4 字节小端）与 REG_DWORD 三种存储形态。
 
 ## 调用方法
 

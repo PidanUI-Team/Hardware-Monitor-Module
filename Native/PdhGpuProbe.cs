@@ -79,8 +79,8 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
 
     private static double? Parse(byte[] buffer, uint count)
     {
-        double? result = null;
         var perEngine = new Dictionary<string, double>(StringComparer.Ordinal);
+        int valid = 0;
 
         // ==== 解析 PDH 数组 ====
         // 同一张显卡每个进程一条记录，按引擎类型跨进程求和后取最大值。
@@ -96,7 +96,14 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                 }
 
                 double value = item.Value.DoubleValue;
-                if (double.IsNaN(value) || value <= 0)
+                if (double.IsNaN(value))
+                {
+                    continue;
+                }
+
+                // 全零也算有效数据：GPU 空闲应返回 0%，而不是与“计数器缺失”混为一谈。
+                valid++;
+                if (value <= 0)
                 {
                     continue;
                 }
@@ -108,12 +115,13 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
             }
         }
 
-        if (perEngine.Count > 0)
+        if (valid == 0)
         {
-            result = Math.Min(1.0, perEngine.Values.Max() / 100.0);
+            return null;
         }
 
-        return result;
+        double max = perEngine.Count > 0 ? perEngine.Values.Max() : 0;
+        return Math.Min(1.0, max / 100.0);
     }
 
     private void DisposeCore()

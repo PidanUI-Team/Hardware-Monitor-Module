@@ -11,11 +11,11 @@ namespace MonitorModule;
 public sealed class DeviceInfoService : IDeviceInfoService
 {
     private string? _cpuName;
-    private string? _gpuName;
+    private IReadOnlyList<string>? _gpuNames;
 
     public string CpuName => _cpuName ??= ReadCpuName();
 
-    public string GpuName => _gpuName ??= ReadGpuName();
+    public IReadOnlyList<string> GpuNames => _gpuNames ??= ReadGpuNames();
 
     private static string ReadCpuName()
     {
@@ -23,15 +23,30 @@ public sealed class DeviceInfoService : IDeviceInfoService
         {
             using RegistryKey? key = Registry.LocalMachine.OpenSubKey(
                 @"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-            return key?.GetValue("ProcessorNameString") as string ?? "CPU";
+            return key?.GetValue("ProcessorNameString") as string ?? "unknown";
         }
         catch
         {
-            return "CPU";
+            return "unknown";
         }
     }
 
-    private static string ReadGpuName()
+    // 显存按注册表实际存储形态解析：常见为 REG_QWORD，部分驱动写成 8 字节小端
+    // REG_BINARY（此前只认 REG_QWORD 会导致多卡机型按 0 参与排序、选错显卡），少数为 DWORD。
+    private static long ReadVramBytes(RegistryKey key)
+    {
+        object? value = key.GetValue("HardwareInformation.qwMemorySize");
+        return value switch
+        {
+            long qword => qword,
+            int dword => dword,
+            byte[] bytes when bytes.Length == 8 => BitConverter.ToInt64(bytes, 0),
+            byte[] bytes when bytes.Length == 4 => BitConverter.ToInt32(bytes, 0),
+            _ => 0,
+        };
+    }
+
+    private static IReadOnlyList<string> ReadGpuNames()
     {
         try
         {
@@ -39,11 +54,10 @@ public sealed class DeviceInfoService : IDeviceInfoService
             using RegistryKey? root = Registry.LocalMachine.OpenSubKey(path);
             if (root is null)
             {
-                return "GPU";
+                return [];
             }
 
-            string? best = null;
-            long bestMemory = -1;
+            List<(string Name, long Vram)> adapters = [];
             foreach (string name in root.GetSubKeyNames())
             {
                 using RegistryKey? key = root.OpenSubKey(name);
@@ -52,25 +66,24 @@ public sealed class DeviceInfoService : IDeviceInfoService
                     continue;
                 }
 
-                string? desc = key.GetValue("DriverDesc") as string;
-                if (string.IsNullOrWhiteSpace(desc))
+                if (key.GetValue("DriverDesc") is not string desc || string.IsNullOrWhiteSpace(desc))
                 {
                     continue;
                 }
 
-                long memory = key.GetValue("HardwareInformation.qwMemorySize") is long value ? value : 0;
-                if (memory >= bestMemory)
-                {
-                    bestMemory = memory;
-                    best = desc;
-                }
+                adapters.Add((desc, ReadVramBytes(key)));
             }
 
-            return best ?? "GPU";
+            // 显存最大的排最前，核显 + 独显机型独显优先；显存信息缺失（按 0 计）的
+            // 保持注册表枚举顺序排在末尾。
+            return adapters
+                .OrderByDescending(item => item.Vram)
+                .Select(item => item.Name)
+                .ToList();
         }
         catch
         {
-            return "GPU";
+            return [];
         }
     }
 }

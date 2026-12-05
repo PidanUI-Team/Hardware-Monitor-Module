@@ -23,7 +23,7 @@ public sealed class SamplingService : ISamplingService
     private Task? _worker;
     private TimeSpan _interval = TimeSpan.FromSeconds(1);
     private (ulong Idle, ulong Total)? _cpuPrevious;
-    private (ulong Rx, ulong Tx)? _networkPrevious;
+    private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
     private long _tick;
     private bool _disposed;
 
@@ -58,6 +58,7 @@ public sealed class SamplingService : ISamplingService
             // 先停旧定时器再起新定时器，避免两个 PeriodicTimer 同时推进差分状态。
             lock (_gate)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 bool wasRunning = _cts is not null;
                 if (wasRunning)
                 {
@@ -154,21 +155,32 @@ public sealed class SamplingService : ISamplingService
         _worker = Task.Run(async () =>
         {
             using var timer = new PeriodicTimer(interval);
-            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+            try
             {
-                try
+                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
                 {
-                    SampleSnapshot snapshot = CollectCore();
-                    Volatile.Write(ref _last, snapshot);
-                    SampleUpdated?.Invoke(this, new SampleUpdatedEventArgs(snapshot));
-                }
-                catch (Exception ex)
-                {
-                    // 单拍失败不影响后续采样，也不弹窗打断用户。
-                    MonitorFaulted?.Invoke(this, new MonitorFaultedEventArgs("采样", ex));
+                    try
+                    {
+                        SampleSnapshot snapshot = CollectCore();
+                        Volatile.Write(ref _last, snapshot);
+                        SampleUpdated?.Invoke(this, new SampleUpdatedEventArgs(snapshot));
+                    }
+                    catch (Exception ex)
+                    {
+                        // 单拍失败不影响后续采样，也不弹窗打断用户。
+                        MonitorFaulted?.Invoke(this, new MonitorFaultedEventArgs("采样", ex));
+                    }
                 }
             }
-        }, token);
+            catch (OperationCanceledException)
+            {
+                // 取消即正常退出，避免留下未观察的 Canceled Task。
+            }
+            catch (ObjectDisposedException)
+            {
+                // 与 Dispose 并发时 timer 可能已被释放，同样按退出处理。
+            }
+        }, CancellationToken.None);
     }
 
     private void StopCore()
@@ -180,6 +192,8 @@ public sealed class SamplingService : ISamplingService
         }
 
         _cts = null;
+        Task? worker = _worker;
+        _worker = null;
         try
         {
             cts.Cancel();
@@ -190,7 +204,19 @@ public sealed class SamplingService : ISamplingService
         }
 
         cts.Dispose();
-        _worker = null;
+        if (worker is not null)
+        {
+            try
+            {
+                // 等待当前拍结束，避免 Dispose 紧接着释放 _collectGate / _gpuProbe
+                // 时 worker 还停在 CollectCore 里使用这些对象。
+                _ = worker.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+                // 等待超时或聚合异常都不阻塞退出清理。
+            }
+        }
     }
 
     // ==== 唯一采集实现 ====
@@ -198,7 +224,14 @@ public sealed class SamplingService : ISamplingService
     {
         if (!_collectGate.Wait(0))
         {
-            return GetSnapshot();
+            SampleSnapshot? cached = Volatile.Read(ref _last);
+            if (cached is not null)
+            {
+                return cached;
+            }
+
+            // 缓存尚未就绪（初始化失败后又被并发占用）时才真的抛错。
+            throw new InvalidOperationException("采样被并发占用且缓存尚未就绪。");
         }
 
         try
@@ -281,7 +314,9 @@ public sealed class SamplingService : ISamplingService
                 }
 
                 total += (ulong)drive.TotalSize;
-                free += (ulong)drive.AvailableFreeSpace;
+                // TotalFreeSpace 是磁盘真实空闲；AvailableFreeSpace 受用户配额限制，
+                // 在配额环境下会低估空闲、虚高占用率。
+                free += (ulong)drive.TotalFreeSpace;
             }
 
             return total == 0 ? 0 : Math.Clamp(1.0 - (double)free / total, 0, 1);
@@ -312,6 +347,7 @@ public sealed class SamplingService : ISamplingService
     {
         try
         {
+            long nowTick = Environment.TickCount64;
             ulong rx = 0;
             ulong tx = 0;
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -327,15 +363,23 @@ public sealed class SamplingService : ISamplingService
             }
 
             var previous = _networkPrevious;
-            _networkPrevious = (rx, tx);
+            _networkPrevious = (rx, tx, nowTick);
             if (previous is null)
             {
                 return (0, 0);
             }
 
+            // 字节差分除以两次采样的实际耗时，换算为字节/秒；
+            // 采样间隔 1~5 秒或 CollectOnce 与定时器混用时口径都成立。
+            double elapsedSeconds = (nowTick - previous.Value.TickMs) / 1000.0;
+            if (elapsedSeconds <= 0)
+            {
+                return (0, 0);
+            }
+
             // 计数器回绕或网卡重置时差值为负，按 0 处理（与 Python 版一致）。
-            double down = rx >= previous.Value.Rx ? rx - previous.Value.Rx : 0;
-            double up = tx >= previous.Value.Tx ? tx - previous.Value.Tx : 0;
+            double down = (rx >= previous.Value.Rx ? rx - previous.Value.Rx : 0) / elapsedSeconds;
+            double up = (tx >= previous.Value.Tx ? tx - previous.Value.Tx : 0) / elapsedSeconds;
             return (Math.Max(0, down), Math.Max(0, up));
         }
         catch
