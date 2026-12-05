@@ -213,7 +213,7 @@ public sealed class SamplingService : ISamplingService
             double memory = ReadMemoryUsage();
             double disk = ReadDiskUsage();
             var (battery, charging) = ReadBattery();
-            double network = ReadNetworkRate();
+            var (down, up) = ReadNetworkRate();
 
             // GPU 利用率只取 PDH 的 GPU Engine 计数器，不依赖任何厂商驱动。
             double? gpuUsage = null;
@@ -230,7 +230,8 @@ public sealed class SamplingService : ISamplingService
                 gpuUsage,
                 battery,
                 charging,
-                network,
+                down,
+                up,
                 TimeSpan.FromMilliseconds(Environment.TickCount64),
                 _cpuName,
                 _gpuName);
@@ -314,7 +315,7 @@ public sealed class SamplingService : ISamplingService
         return (Math.Clamp(status.BatteryLifePercent, 0f, 100f), status.ACLineStatus == 1);
     }
 
-    private double ReadNetworkRate()
+    private (double Down, double Up) ReadNetworkRate()
     {
         try
         {
@@ -336,17 +337,17 @@ public sealed class SamplingService : ISamplingService
             _networkPrevious = (rx, tx);
             if (previous is null)
             {
-                return 0;
+                return (0, 0);
             }
 
             // 计数器回绕或网卡重置时差值为负，按 0 处理（与 Python 版一致）。
             double down = rx >= previous.Value.Rx ? rx - previous.Value.Rx : 0;
             double up = tx >= previous.Value.Tx ? tx - previous.Value.Tx : 0;
-            return Math.Max(0, down + up);
+            return (Math.Max(0, down), Math.Max(0, up));
         }
         catch
         {
-            return 0;
+            return (0, 0);
         }
     }
 

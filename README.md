@@ -17,7 +17,8 @@
 | `MemoryUsage` | `double` | 0~1 | `GlobalMemoryStatusEx`，物理内存占用率 |
 | `DiskUsage` | `double` | 0~1 | `DriveInfo` 汇总所有固定磁盘的容量与可用空间 |
 | `GpuUsage` | `double?` | 0~1，不可用时为 `null` | PDH `\GPU Engine(*)\Utilization Percentage` |
-| `NetworkBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 收发字节差分，回绕按 0 处理 |
+| `NetworkDownloadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 接收字节差分，回绕按 0 处理 |
+| `NetworkUploadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 发送字节差分，回绕按 0 处理 |
 | `BatteryPercent` | `float?` | 0~100，台式机为 `null` | `GetSystemPowerStatus` |
 | `IsCharging` | `bool` | 是否接通电源 | `GetSystemPowerStatus` |
 | `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
@@ -56,7 +57,7 @@ using ISamplingService sampling = new SamplingService();
 sampling.SampleUpdated += (_, e) =>
 {
     var s = e.Snapshot;
-    Console.WriteLine($"CPU {s.CpuUsage:P0} · 内存 {s.MemoryUsage:P0} · 网速 {s.NetworkBytesPerSecond / 1024:0} KB/s");
+    Console.WriteLine($"CPU {s.CpuUsage:P0} · 内存 {s.MemoryUsage:P0} · 下行 {s.NetworkDownloadBytesPerSecond / 1024:0} KB/s · 上行 {s.NetworkUploadBytesPerSecond / 1024:0} KB/s");
 };
 sampling.MonitorFaulted += (_, e) =>
     Console.Error.WriteLine($"[{e.Source}] {e.Exception.Message}");

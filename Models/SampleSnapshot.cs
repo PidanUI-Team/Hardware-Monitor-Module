@@ -9,7 +9,8 @@ public sealed record SampleSnapshot(
     double? GpuUsage,
     float? BatteryPercent,
     bool IsCharging,
-    double NetworkBytesPerSecond,
+    double NetworkDownloadBytesPerSecond,
+    double NetworkUploadBytesPerSecond,
     TimeSpan Uptime,
     string CpuName,
     string GpuName);
