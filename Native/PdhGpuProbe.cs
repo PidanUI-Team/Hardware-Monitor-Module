@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace MonitorModule.Native;
@@ -42,23 +43,42 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
 
     public double? TryGetUtilization()
     {
+        IReadOnlyList<double?> perAdapter = TryGetUtilizations();
+        double max = 0;
+        foreach (double? value in perAdapter)
+        {
+            if (value is double v && v > max)
+            {
+                max = v;
+            }
+        }
+
+        return perAdapter.Count > 0 ? max : null;
+    }
+
+    /// <summary>
+    /// 每个物理适配器的利用率，按 PDH 实例名的 phys 索引排列；
+    /// 该拍无有效实例的卡为 null，计数器不可用时为空列表。
+    /// </summary>
+    public IReadOnlyList<double?> TryGetUtilizations()
+    {
         if (_counter == 0)
         {
-            return null;
+            return [];
         }
 
         try
         {
             if (PdhApi.CollectQueryData(_query) != 0)
             {
-                return null;
+                return [];
             }
 
             uint size = 0;
             int rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out uint count, null);
             if (rc != 0 && size == 0)
             {
-                return null;
+                return [];
             }
 
             // 多留 16 字节余量，避免个别版本写满时的越界风险。
@@ -66,24 +86,56 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
             rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out count, buffer);
             if (rc != 0 || count == 0)
             {
-                return null;
+                return [];
             }
 
             return Parse(buffer, count);
         }
         catch
         {
-            return null;
+            return [];
         }
     }
 
-    private static double? Parse(byte[] buffer, uint count)
+    /// <summary>PDH GPU Engine 实例名中的 luid_0xHHHHHHHH_0xLLLLLLLL，与 DXGI AdapterLuid 对应。</summary>
+    private static bool TryParseLuid(string name, out ulong luid)
     {
-        var perEngine = new Dictionary<string, double>(StringComparer.Ordinal);
-        int valid = 0;
+        luid = 0;
+        int pos = name.IndexOf("luid_0x", StringComparison.Ordinal);
+        if (pos < 0)
+        {
+            return false;
+        }
+
+        int start = pos + "luid_".Length;
+        int separator = name.IndexOf('_', start);
+        if (separator < 0
+            || !uint.TryParse(name[(start + 2)..separator], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint high))
+        {
+            return false;
+        }
+
+        int lowStart = separator + 3;
+        int end = lowStart;
+        while (end < name.Length && Uri.IsHexDigit(name[end]))
+        {
+            end++;
+        }
+
+        return end > lowStart
+            && uint.TryParse(name[lowStart..end], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint low)
+            && (luid = ((ulong)high << 32) | low) >= 0;
+    }
+
+    private static double?[] Parse(byte[] buffer, uint count)
+    {
+        // 同一张显卡每个进程一条记录：按 (luid, 引擎类型) 跨进程求和后，
+        // 每张卡取引擎最大值；数组按 DXGI 硬件适配器索引排列。
+        IReadOnlyList<(ulong Luid, string Description)> catalog = DxgiApi.GetHardwareAdaptersCached();
+        var perAdapterEngine = new Dictionary<(ulong Luid, string Tag), double>();
+        var hasData = new Dictionary<ulong, bool>();
 
         // ==== 解析 PDH 数组 ====
-        // 同一张显卡每个进程一条记录，按引擎类型跨进程求和后取最大值。
         fixed (byte* raw = buffer)
         {
             PdhApi.PdhFmtCounterValueItem* items = (PdhApi.PdhFmtCounterValueItem*)raw;
@@ -101,27 +153,54 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                     continue;
                 }
 
+                string name = Marshal.PtrToStringUni(item.Name) ?? string.Empty;
+                if (!TryParseLuid(name, out ulong luid))
+                {
+                    continue;
+                }
+
+                int typePos = name.IndexOf("engtype_", StringComparison.Ordinal);
+                string tag = typePos >= 0 ? name[typePos..] : name;
+
                 // 全零也算有效数据：GPU 空闲应返回 0%，而不是与“计数器缺失”混为一谈。
-                valid++;
+                hasData[luid] = true;
                 if (value <= 0)
                 {
                     continue;
                 }
 
-                string name = Marshal.PtrToStringUni(item.Name) ?? string.Empty;
-                int pos = name.IndexOf("engtype_", StringComparison.Ordinal);
-                string tag = pos >= 0 ? name[pos..] : name;
-                perEngine[tag] = perEngine.GetValueOrDefault(tag) + value;
+                perAdapterEngine[(luid, tag)] = perAdapterEngine.GetValueOrDefault((luid, tag)) + value;
             }
         }
 
-        if (valid == 0)
+        if (catalog.Count == 0)
         {
-            return null;
+            return [];
         }
 
-        double max = perEngine.Count > 0 ? perEngine.Values.Max() : 0;
-        return Math.Min(1.0, max / 100.0);
+        double?[] result = new double?[catalog.Count];
+        for (int i = 0; i < catalog.Count; i++)
+        {
+            ulong luid = catalog[i].Luid;
+            double sum = 0;
+            bool valid = false;
+            foreach ((ulong keyLuid, string tag) in perAdapterEngine.Keys)
+            {
+                if (keyLuid == luid)
+                {
+                    sum = Math.Max(sum, perAdapterEngine[(keyLuid, tag)]);
+                }
+            }
+
+            if (hasData.TryGetValue(luid, out bool hasValue) && hasValue)
+            {
+                valid = true;
+            }
+
+            result[i] = valid ? Math.Min(1.0, sum / 100.0) : null;
+        }
+
+        return result;
     }
 
     private void DisposeCore()

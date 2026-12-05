@@ -1,11 +1,12 @@
 using System.Runtime.Versioning;
 using Microsoft.Win32;
+using MonitorModule.Native;
 
 namespace MonitorModule;
 
 /// <summary>
-/// 硬件名称查询：从注册表读取 CPU / GPU 型号名，首次访问时读取并缓存。
-/// 名称是静态信息，不随采样快照推送，需要时单独获取即可。
+/// 硬件名称查询：CPU 从注册表读取，GPU 首选 DXGI 适配器枚举（与占用率数组同序），
+/// 首次访问时读取并缓存。名称是静态信息，不随采样快照推送，需要时单独获取即可。
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class DeviceInfoService : IDeviceInfoService
@@ -48,6 +49,18 @@ public sealed class DeviceInfoService : IDeviceInfoService
 
     private static IReadOnlyList<string> ReadGpuNames()
     {
+        // 首选 DXGI 适配器目录：顺序与占用率数组（GpuUsages）同源同序，名称可直接对应。
+        if (DxgiApi.GetHardwareAdaptersCached() is { Count: > 0 } adapters)
+        {
+            return adapters.Select(item => item.Description).ToList();
+        }
+
+        // DXGI 不可用时回退注册表枚举；顺序可能与占用率数组不一致，仅保底可读。
+        return ReadGpuNamesFromRegistry();
+    }
+
+    private static IReadOnlyList<string> ReadGpuNamesFromRegistry()
+    {
         try
         {
             const string path = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -57,7 +70,7 @@ public sealed class DeviceInfoService : IDeviceInfoService
                 return [];
             }
 
-            List<(string Name, long Vram)> adapters = [];
+            List<string> names = [];
             foreach (string name in root.GetSubKeyNames())
             {
                 // 设备实例键是纯数字（0000、0001…）；Properties / Configuration 等
@@ -77,7 +90,7 @@ public sealed class DeviceInfoService : IDeviceInfoService
                         && key.GetValue("DriverDesc") is string desc
                         && !string.IsNullOrWhiteSpace(desc))
                     {
-                        adapters.Add((desc, ReadVramBytes(key)));
+                        names.Add(desc);
                     }
                 }
                 catch
@@ -90,12 +103,7 @@ public sealed class DeviceInfoService : IDeviceInfoService
                 }
             }
 
-            // 显存最大的排最前，核显 + 独显机型独显优先；显存信息缺失（按 0 计）的
-            // 保持注册表枚举顺序排在末尾。
-            return adapters
-                .OrderByDescending(item => item.Vram)
-                .Select(item => item.Name)
-                .ToList();
+            return names;
         }
         catch
         {

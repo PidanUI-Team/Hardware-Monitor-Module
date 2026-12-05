@@ -24,6 +24,8 @@ public sealed class SamplingService : ISamplingService
     private TimeSpan _interval = TimeSpan.FromSeconds(1);
     private (ulong Idle, ulong Total)? _cpuPrevious;
     private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
+    // GPU 每 3 拍才刷新一次 PDH 查询；其余拍沿用最近一次有效值，快照始终携带可显示的 GPU 数据。
+    private IReadOnlyList<double?> _lastGpuUsages = [];
     private long _tick;
     private bool _disposed;
 
@@ -243,19 +245,25 @@ public sealed class SamplingService : ISamplingService
             var (battery, charging) = ReadBattery();
             var (down, up) = ReadNetworkRate();
 
-            // GPU 利用率只取 PDH 的 GPU Engine 计数器，不依赖任何厂商驱动。
-            double? gpuUsage = null;
+            // GPU 利用率只取 PDH 的 GPU Engine 计数器，不依赖任何厂商驱动；
+            // 每 3 拍才发起 PDH 查询，失败时保留上次有效值。
             if (tick % 3 == 0)
             {
-                gpuUsage = _gpuProbe.TryGetUtilization();
+                IReadOnlyList<double?> usages = _gpuProbe.TryGetUtilizations();
+                if (usages.Count > 0)
+                {
+                    _lastGpuUsages = usages;
+                }
             }
+
+            IReadOnlyList<double?> gpuUsages = _lastGpuUsages;
 
             return new SampleSnapshot(
                 DateTimeOffset.Now,
                 cpu,
                 memory,
                 disk,
-                gpuUsage,
+                gpuUsages,
                 battery,
                 charging,
                 down,

@@ -16,7 +16,8 @@
 | `CpuUsage` | `double` | 0~1 | `GetSystemTimes` 两次采样差分 |
 | `MemoryUsage` | `double` | 0~1 | `GlobalMemoryStatusEx`，物理内存占用率 |
 | `DiskUsage` | `double` | 0~1 | `DriveInfo` 汇总所有固定磁盘的容量与 `TotalFreeSpace` 空闲空间（不受用户配额影响） |
-| `GpuUsage` | `double?` | 0~1，不可用时为 `null` | PDH `\GPU Engine(*)\Utilization Percentage` |
+| `GpuUsages` | `IReadOnlyList<double?>` | 每块 0~1，该拍无数据为 `null`，不可用时为空列表 | PDH `\GPU Engine(*)\Utilization Percentage`，按实例的 LUID 归属到 DXGI 硬件适配器，每卡内按引擎类型跨进程求和取最大 |
+| `MaxGpuUsage` | `double?` | 0~1，不可用时为 `null` | `GpuUsages` 中可用值的最大值（旧单值口径） |
 | `NetworkDownloadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 接收字节差分，除以两次采样实际耗时，回绕按 0 处理 |
 | `NetworkUploadBytesPerSecond` | `double` | 字节/秒 | 所有非回环网卡 IPv4 发送字节差分，除以两次采样实际耗时，回绕按 0 处理 |
 | `BatteryPercent` | `float?` | 0~100，台式机为 `null` | `GetSystemPowerStatus` |
@@ -24,7 +25,7 @@
 | `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
 | `Uptime` | `TimeSpan` | **系统**开机时长（非进程运行时长） | `Environment.TickCount64` |
 
-GPU 利用率按引擎类型跨进程求和后取最大值，与任务管理器口径接近；**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才刷新一次，其余帧 `GpuUsage` 为 `null`；拿到了数据但全部进程都是 0% 时返回 `0`，与计数器缺失（`null`）不同，空闲时不会再显示为无数据。调用方需要自行保留上一个有效值，或在 `null` 时显示占位符。
+GPU 利用率按实例名中的 LUID 归属到 DXGI 硬件适配器，多显卡机器每块卡一个独立值（`GpuUsages`，顺序与 `IDeviceInfoService.GpuNames` 一致）；单卡兼容旧口径可读 `MaxGpuUsage`。**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才发起一次 PDH 查询，其余帧沿用最近一次有效值——快照始终携带可显示的 GPU 数据；拿到了数据但全部进程都是 0% 时返回 `0`，与计数器缺失（空列表）不同，空闲时不会再显示为无数据。调用方在 `GpuUsages[i]` 为 `null` 时（该拍该卡无引擎实例）显示占位符即可。
 
 `MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
 
@@ -39,7 +40,7 @@ IDeviceInfoService info = new DeviceInfoService();
 Console.WriteLine($"{info.CpuName} · {string.Join(" / ", info.GpuNames)}");
 ```
 
-首次访问对应属性时从注册表读取并缓存：CPU 取 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`，读取失败回退为 `"unknown"`；GPU 枚举显卡类驱动项的数字设备实例键（`0000`、`0001`…），逐键容错读取 `DriverDesc`——管理键（`Configuration` 等）非管理员无权访问，单个键失败只跳过、不会让整体返回空集合。所有型号按显存降序排列（核显 + 独显机型独显优先），显存信息缺失的保持枚举顺序排在末尾，全部失败返回空集合。显存大小同时识别 REG_QWORD、REG_BINARY（8/4 字节小端）与 REG_DWORD 三种存储形态。
+首次访问对应属性时读取并缓存：CPU 取注册表 `HARDWARE\DESCRIPTION\System\CentralProcessor\0` 的 `ProcessorNameString`，读取失败回退为 `"unknown"`；GPU 首选 DXGI 适配器枚举（`EnumAdapters1` + `GetDesc1`），顺序与采样快照的 `GpuUsages` 索引一一对齐，可直接用于“按卡切换显示”；DXGI 不可用时回退注册表枚举显卡类驱动项（逐键容错，管理键无权访问只跳过），但顺序不再与占用率数组对齐。
 
 ## 调用方法
 
@@ -130,7 +131,8 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
 | `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
-| `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与解析 |
+| `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
+| `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 程序集版本与平台声明 |
 
 系统 API 默认使用源生成的 `[LibraryImport]`；只有 `PdhGetFormattedCounterArrayW` 因需要两段式变长缓冲保留 `[DllImport]`。
@@ -139,8 +141,8 @@ services.AddSingleton<ISamplingService, SamplingService>();
 
 - 仅支持 Windows；未在 ARM64 上验证。
 - 磁盘 / 网络为汇总值：不区分单块磁盘、单张网卡；网络只统计 IPv4 字节数（排除回环网卡），不含 IPv6。
-- GPU 只有总利用率，不提供温度、显存占用或单进程细分。
-- PDH `GPU Engine` 计数器缺失时静默降级为 `null`，调用方需显示为“—”。
+- GPU 只有总利用率，不提供温度、显存占用或单进程细分；PDH 实例缺失的卡该拍为 `null`。
+- PDH `GPU Engine` 计数器缺失时静默降级为空列表，调用方需显示为“—”。
 - 默认按 1~5 秒采样；更短的周期需要自行修改 `Interval` 的钳制范围。
 
 ## 许可证

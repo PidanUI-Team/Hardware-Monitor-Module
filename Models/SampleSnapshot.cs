@@ -6,12 +6,37 @@ public sealed record SampleSnapshot(
     double CpuUsage,
     double MemoryUsage,
     double DiskUsage,
-    double? GpuUsage,
+    /// <summary>每个物理适配器的 GPU 利用率（按 PDH 实例的 phys 索引排列）；该拍无数据的卡为 null，计数器不可用时为空列表。</summary>
+    IReadOnlyList<double?> GpuUsages,
     float? BatteryPercent,
     bool IsCharging,
     double NetworkDownloadBytesPerSecond,
     double NetworkUploadBytesPerSecond,
-    TimeSpan Uptime);
+    TimeSpan Uptime)
+{
+    /// <summary>全部物理适配器中可用的最大利用率，等价于旧单值口径；无任何可用数据时为 null。</summary>
+    public double? MaxGpuUsage
+    {
+        get
+        {
+            if (GpuUsages.Count == 0)
+            {
+                return null;
+            }
+
+            double max = 0;
+            foreach (double? value in GpuUsages)
+            {
+                if (value is double v && v > max)
+                {
+                    max = v;
+                }
+            }
+
+            return max;
+        }
+    }
+}
 
 /// <summary>采样更新事件参数。</summary>
 public sealed class SampleUpdatedEventArgs(SampleSnapshot snapshot) : EventArgs

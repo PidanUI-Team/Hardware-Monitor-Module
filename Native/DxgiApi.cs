@@ -1,0 +1,165 @@
+using System.Runtime.InteropServices;
+
+namespace MonitorModule.Native;
+
+// ==== DXGI 适配器枚举 ====
+// GPU 占用率（PDH 实例 luid）与 GPU 名称需要同一套适配器顺序；PDH 实例名中的
+// luid_ 与 DXGI AdapterLuid 一一对应，因此用 DXGI 作为唯一的适配器目录来源。
+// COM 通过 vtable 指针手动调用，不引入额外的互操作程序集。
+internal static unsafe class DxgiApi
+{
+    public const uint AdapterFlagSoftware = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+
+        public readonly ulong Value => ((ulong)(uint)HighPart << 32) | LowPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct AdapterDesc1
+    {
+        public const int DescriptionLength = 128;
+
+        public fixed char Description[DescriptionLength];
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public nuint DedicatedVideoMemory;
+        public nuint DedicatedSystemMemory;
+        public nuint SharedSystemMemory;
+        public Luid AdapterLuid;
+        public uint Flags;
+    }
+
+    // IDXGIFactory1 的接口 ID。
+    private static readonly Guid Factory1Iid = new("770aae78-f26f-4dba-a829-253c83d1b387");
+
+    // riid 用裸指针显式传递：in/ref Guid 在部分运行时版本下会被按值编组，
+    // 导致 native 侧读到垃圾 GUID 而返回 E_NOINTERFACE。
+    [DllImport("dxgi.dll", EntryPoint = "CreateDXGIFactory1", PreserveSig = true)]
+    private static extern int CreateDXGIFactory1(nint riid, out nint factory);
+
+    internal static int CreateFactory1(out nint factory)
+    {
+        // 局部变量的地址在 P/Invoke 过程中稳定，无需 fixed。
+        Guid iid = Factory1Iid;
+        return CreateDXGIFactory1(new nint(&iid), out factory);
+    }
+
+    internal static int EnumAdapters1(nint factory, uint index, out nint adapter)
+    {
+        nint vtbl = *(nint*)factory;
+        var fn = (delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)(*(nint**)(vtbl + 12 * sizeof(nint*)));
+        fixed (nint* pAdapter = &adapter)
+        {
+            return fn(factory, index, pAdapter);
+        }
+    }
+
+    internal static int GetDesc1(nint adapter, out AdapterDesc1 desc)
+    {
+        nint vtbl = *(nint*)adapter;
+        var fn = (delegate* unmanaged[Stdcall]<nint, AdapterDesc1*, int>)(*(nint**)(vtbl + 10 * sizeof(nint*)));
+        fixed (AdapterDesc1* pDesc = &desc)
+        {
+            return fn(adapter, pDesc);
+        }
+    }
+
+    /// <summary>读取适配器描述字符串；Description 是 fixed buffer，需要在引用上取指针。</summary>
+    internal static string ReadDescription(ref AdapterDesc1 desc)
+    {
+        fixed (char* p = desc.Description)
+        {
+            return new string(p);
+        }
+    }
+
+    internal static void Release(nint comObject)
+    {
+        nint vtbl = *(nint*)comObject;
+        var fn = (delegate* unmanaged[Stdcall]<nint, uint>)(*(nint**)(vtbl + 2 * sizeof(nint*)));
+        _ = fn(comObject);
+    }
+
+    // 适配器目录基本静态（热插拔 eGPU 极罕见），首次枚举后缓存，供 PDH 解析与名称查询共用。
+    private static IReadOnlyList<(ulong Luid, string Description)>? _cachedAdapters;
+    private static readonly Lock _catalogGate = new();
+
+    internal static IReadOnlyList<(ulong Luid, string Description)> GetHardwareAdaptersCached()
+    {
+        lock (_catalogGate)
+        {
+            if (_cachedAdapters is null)
+            {
+                _cachedAdapters = TryGetHardwareAdapters(out List<(ulong Luid, string Description)> adapters)
+                    ? adapters
+                    : [];
+            }
+
+            return _cachedAdapters;
+        }
+    }
+
+    /// <summary>
+    /// 枚举全部硬件适配器（排除软件渲染器），按 DXGI 适配器索引排列。
+    /// 这个顺序与 PDH GPU Engine 实例 phys_N 索引一致。
+    /// </summary>
+    internal static bool TryGetHardwareAdapters(out List<(ulong Luid, string Description)> adapters)
+    {        adapters = [];
+        try
+        {
+            if (CreateFactory1(out nint factory) != 0 || factory == nint.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                for (uint index = 0; ; index++)
+                {
+                    if (EnumAdapters1(factory, index, out nint adapter) != 0)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        if (GetDesc1(adapter, out AdapterDesc1 desc) != 0)
+                        {
+                            continue;
+                        }
+
+                        if ((desc.Flags & AdapterFlagSoftware) != 0)
+                        {
+                            continue;
+                        }
+
+                        string name = ReadDescription(ref desc).Trim();
+                        adapters.Add((desc.AdapterLuid.Value, string.IsNullOrWhiteSpace(name) ? $"GPU {index}" : name));
+                    }
+                    finally
+                    {
+                        Release(adapter);
+                    }
+                }
+
+                return adapters.Count > 0;
+            }
+            finally
+            {
+                Release(factory);
+            }
+        }
+        catch
+        {
+            adapters = [];
+            return false;
+        }
+    }
+}
