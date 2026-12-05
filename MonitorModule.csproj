@@ -8,10 +8,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>MonitorModule</RootNamespace>
     <AssemblyName>MonitorModule</AssemblyName>
-
-    <!-- 版本由 AssemblyInfo.cs 手写维护。 -->
-    <GenerateAssemblyVersionAttribute>false</GenerateAssemblyVersionAttribute>
-    <GenerateAssemblyFileVersionAttribute>false</GenerateAssemblyFileVersionAttribute>
+	<AssemblyTitle>Hardware Monitor Module</AssemblyTitle>
+	<AssemblyVersion>1.0.0.2</AssemblyVersion>
+	<Company>PidanUI Team</Company>
   </PropertyGroup>
 
 </Project>
