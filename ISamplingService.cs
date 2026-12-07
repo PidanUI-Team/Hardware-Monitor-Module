@@ -20,6 +20,9 @@ public interface ISamplingService : IDisposable
     /// <summary>设置参与监控的指标；关闭的指标停止采集，其差分基准会被重置。</summary>
     void SetEnabledMetrics(IEnumerable<MetricKind> metrics);
 
+    /// <summary>重启采样时钟，使所有指标从同一拍重新开始刷新。</summary>
+    void ResetClock();
+
     /// <summary>读取最近一次缓存快照，不触发采集、不触发事件。</summary>
     SampleSnapshot GetSnapshot();
 

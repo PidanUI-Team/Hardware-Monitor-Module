@@ -112,8 +112,10 @@ public sealed class SamplingService : ISamplingService
         }
 
         HashSet<MetricKind> enabled = metrics.ToHashSet();
+        bool changed;
         lock (_valueGate)
         {
+            changed = !_enabledMetrics.SetEquals(enabled);
             _enabledMetrics = enabled;
             // 关闭差分指标时清空基准，重新启用后不会出现跨越关闭时长的尖峰。
             if (!enabled.Contains(MetricKind.Cpu))
@@ -125,6 +127,28 @@ public sealed class SamplingService : ISamplingService
             {
                 _networkPrevious = null;
             }
+        }
+
+        // 列增减后重启时钟：新列从整拍起点开始计数，避免各列刷新节拍不一致。
+        if (changed)
+        {
+            ResetClock();
+        }
+    }
+
+    public void ResetClock()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            // 尚未启动时无需重启；启动后先停旧 PeriodicTimer 再起新定时器。
+            if (_cts is null)
+            {
+                return;
+            }
+
+            StopCore();
+            StartCore();
         }
     }
 
