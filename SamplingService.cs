@@ -9,7 +9,7 @@ using MonitorModule.Native;
 namespace MonitorModule;
 
 /// <summary>
-/// 系统指标采样服务：唯一的 CollectCore 同时服务于后台事件与两个拉取入口。
+/// 系统指标采样服务：后台循环只采集启用的指标，每个指标有独立缓存与读取入口。
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class SamplingService : ISamplingService
@@ -17,15 +17,29 @@ public sealed class SamplingService : ISamplingService
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _collectGate = new(1, 1);
     private readonly PdhGpuProbe _gpuProbe = new();
+    private readonly object _valueGate = new();
 
     private SampleSnapshot? _last;
     private CancellationTokenSource? _cts;
     private Task? _worker;
     private TimeSpan _interval = TimeSpan.FromSeconds(1);
+
+    // 默认全部启用；ConfigService 会在初始化后按用户配置覆盖。
+    private HashSet<MetricKind> _enabledMetrics = Enum.GetValues<MetricKind>().ToHashSet();
+
+    // 每个指标独立缓存，界面按需读取，不再依赖合并快照。
+    private double _cpuUsage;
+    private double _memoryUsage;
+    private double _diskUsage;
+    private IReadOnlyList<double?> _gpuUsages = [];
+    private float? _batteryPercent;
+    private bool _isCharging;
+    private double _networkDown;
+    private double _networkUp;
+
     private (ulong Idle, ulong Total)? _cpuPrevious;
     private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
-    // GPU 每 3 拍才刷新一次 PDH 查询；其余拍沿用最近一次有效值，快照始终携带可显示的 GPU 数据。
-    private IReadOnlyList<double?> _lastGpuUsages = [];
+    // GPU 每 3 拍才刷新一次 PDH 查询；其余拍沿用最近一次有效值。
     private long _tick;
     private bool _disposed;
 
@@ -79,13 +93,51 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
+    public IReadOnlySet<MetricKind> EnabledMetrics
+    {
+        get
+        {
+            lock (_valueGate)
+            {
+                return new HashSet<MetricKind>(_enabledMetrics);
+            }
+        }
+    }
+
+    public void SetEnabledMetrics(IEnumerable<MetricKind> metrics)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+
+        HashSet<MetricKind> enabled = metrics.ToHashSet();
+        lock (_valueGate)
+        {
+            _enabledMetrics = enabled;
+            // 关闭差分指标时清空基准，重新启用后不会出现跨越关闭时长的尖峰。
+            if (!enabled.Contains(MetricKind.Cpu))
+            {
+                _cpuPrevious = null;
+            }
+
+            if (!enabled.Contains(MetricKind.Network))
+            {
+                _networkPrevious = null;
+            }
+        }
+    }
+
     public SampleSnapshot GetSnapshot()
         => Volatile.Read(ref _last)
            ?? throw new InvalidOperationException("采样尚未初始化。");
 
     public SampleSnapshot CollectOnce()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
 
         // 与定时器共用采集入口，但不发布事件，避免界面收到双份更新。
         if (!_collectGate.Wait(0))
@@ -95,13 +147,81 @@ public sealed class SamplingService : ISamplingService
 
         try
         {
-            SampleSnapshot snapshot = CollectCore();
-            Volatile.Write(ref _last, snapshot);
-            return snapshot;
+            return CollectCoreUnderGate();
         }
         finally
         {
             _collectGate.Release();
+        }
+    }
+
+    public double GetCpuUsage()
+    {
+        lock (_valueGate)
+        {
+            return _cpuUsage;
+        }
+    }
+
+    public double GetMemoryUsage()
+    {
+        lock (_valueGate)
+        {
+            return _memoryUsage;
+        }
+    }
+
+    public double GetDiskUsage()
+    {
+        lock (_valueGate)
+        {
+            return _diskUsage;
+        }
+    }
+
+    public IReadOnlyList<double?> GetGpuUsages()
+    {
+        lock (_valueGate)
+        {
+            return _gpuUsages;
+        }
+    }
+
+    public double? GetMaxGpuUsage()
+    {
+        lock (_valueGate)
+        {
+            if (_gpuUsages.Count == 0)
+            {
+                return null;
+            }
+
+            double max = 0;
+            foreach (double? value in _gpuUsages)
+            {
+                if (value is double usage && usage > max)
+                {
+                    max = usage;
+                }
+            }
+
+            return max;
+        }
+    }
+
+    public (float? Percent, bool Charging) GetBattery()
+    {
+        lock (_valueGate)
+        {
+            return (_batteryPercent, _isCharging);
+        }
+    }
+
+    public (double DownloadBytesPerSecond, double UploadBytesPerSecond) GetNetworkRate()
+    {
+        lock (_valueGate)
+        {
+            return (_networkDown, _networkUp);
         }
     }
 
@@ -164,7 +284,6 @@ public sealed class SamplingService : ISamplingService
                     try
                     {
                         SampleSnapshot snapshot = CollectCore();
-                        Volatile.Write(ref _last, snapshot);
                         SampleUpdated?.Invoke(this, new SampleUpdatedEventArgs(snapshot));
                     }
                     catch (Exception ex)
@@ -221,7 +340,7 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    // ==== 唯一采集实现 ====
+    // ==== 采集入口 ====
     private SampleSnapshot CollectCore()
     {
         if (!_collectGate.Wait(0))
@@ -238,42 +357,97 @@ public sealed class SamplingService : ISamplingService
 
         try
         {
-            long tick = Interlocked.Increment(ref _tick);
-            double cpu = ReadCpuUsage();
-            double memory = ReadMemoryUsage();
-            double disk = ReadDiskUsage();
-            var (battery, charging) = ReadBattery();
-            var (down, up) = ReadNetworkRate();
-
-            // GPU 利用率只取 PDH 的 GPU Engine 计数器，不依赖任何厂商驱动；
-            // 每 3 拍才发起 PDH 查询，失败时保留上次有效值。
-            if (tick % 3 == 0)
-            {
-                IReadOnlyList<double?> usages = _gpuProbe.TryGetUtilizations();
-                if (usages.Count > 0)
-                {
-                    _lastGpuUsages = usages;
-                }
-            }
-
-            IReadOnlyList<double?> gpuUsages = _lastGpuUsages;
-
-            return new SampleSnapshot(
-                DateTimeOffset.Now,
-                cpu,
-                memory,
-                disk,
-                gpuUsages,
-                battery,
-                charging,
-                down,
-                up,
-                TimeSpan.FromMilliseconds(Environment.TickCount64));
+            return CollectCoreUnderGate();
         }
         finally
         {
             _collectGate.Release();
         }
+    }
+
+    /// <summary>调用方必须持有 _collectGate；只刷新当前启用的指标。</summary>
+    private SampleSnapshot CollectCoreUnderGate()
+    {
+        HashSet<MetricKind> enabled = Volatile.Read(ref _enabledMetrics);
+        long tick = Interlocked.Increment(ref _tick);
+
+        if (enabled.Contains(MetricKind.Cpu))
+        {
+            double value = ReadCpuUsage();
+            lock (_valueGate)
+            {
+                _cpuUsage = value;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Memory))
+        {
+            double value = ReadMemoryUsage();
+            lock (_valueGate)
+            {
+                _memoryUsage = value;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Disk))
+        {
+            double value = ReadDiskUsage();
+            lock (_valueGate)
+            {
+                _diskUsage = value;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Gpu) && tick % 3 == 0)
+        {
+            IReadOnlyList<double?> usages = _gpuProbe.TryGetUtilizations();
+            if (usages.Count > 0)
+            {
+                lock (_valueGate)
+                {
+                    _gpuUsages = usages;
+                }
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Battery))
+        {
+            (float? percent, bool charging) = ReadBattery();
+            lock (_valueGate)
+            {
+                _batteryPercent = percent;
+                _isCharging = charging;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Network))
+        {
+            (double down, double up) = ReadNetworkRate();
+            lock (_valueGate)
+            {
+                _networkDown = down;
+                _networkUp = up;
+            }
+        }
+
+        SampleSnapshot snapshot;
+        lock (_valueGate)
+        {
+            snapshot = new SampleSnapshot(
+                DateTimeOffset.Now,
+                _cpuUsage,
+                _memoryUsage,
+                _diskUsage,
+                _gpuUsages,
+                _batteryPercent,
+                _isCharging,
+                _networkDown,
+                _networkUp,
+                TimeSpan.FromMilliseconds(Environment.TickCount64));
+            Volatile.Write(ref _last, snapshot);
+        }
+
+        return snapshot;
     }
 
     // ==== 各指标读取 ====
@@ -285,16 +459,19 @@ public sealed class SamplingService : ISamplingService
         }
 
         (ulong Idle, ulong Total) current = (idle.Value, kernel.Value + user.Value);
-        var previous = _cpuPrevious;
-        _cpuPrevious = current;
-        if (previous is null)
+        lock (_valueGate)
         {
-            return 0;
-        }
+            (ulong Idle, ulong Total)? previous = _cpuPrevious;
+            _cpuPrevious = current;
+            if (previous is null)
+            {
+                return 0;
+            }
 
-        ulong idleDelta = current.Idle - Math.Min(previous.Value.Idle, current.Idle);
-        ulong totalDelta = current.Total - Math.Min(previous.Value.Total, current.Total);
-        return totalDelta == 0 ? 0 : Math.Clamp(1.0 - (double)idleDelta / totalDelta, 0, 1);
+            ulong idleDelta = current.Idle - Math.Min(previous.Value.Idle, current.Idle);
+            ulong totalDelta = current.Total - Math.Min(previous.Value.Total, current.Total);
+            return totalDelta == 0 ? 0 : Math.Clamp(1.0 - (double)idleDelta / totalDelta, 0, 1);
+        }
     }
 
     private static double ReadMemoryUsage()
@@ -370,25 +547,28 @@ public sealed class SamplingService : ISamplingService
                 tx += (ulong)stats.BytesSent;
             }
 
-            var previous = _networkPrevious;
-            _networkPrevious = (rx, tx, nowTick);
-            if (previous is null)
+            lock (_valueGate)
             {
-                return (0, 0);
-            }
+                (ulong Rx, ulong Tx, long TickMs)? previous = _networkPrevious;
+                _networkPrevious = (rx, tx, nowTick);
+                if (previous is null)
+                {
+                    return (0, 0);
+                }
 
-            // 字节差分除以两次采样的实际耗时，换算为字节/秒；
-            // 采样间隔 1~5 秒或 CollectOnce 与定时器混用时口径都成立。
-            double elapsedSeconds = (nowTick - previous.Value.TickMs) / 1000.0;
-            if (elapsedSeconds <= 0)
-            {
-                return (0, 0);
-            }
+                // 字节差分除以两次采样的实际耗时，换算为字节/秒；
+                // 采样间隔 1~5 秒或 CollectOnce 与定时器混用时口径都成立。
+                double elapsedSeconds = (nowTick - previous.Value.TickMs) / 1000.0;
+                if (elapsedSeconds <= 0)
+                {
+                    return (0, 0);
+                }
 
-            // 计数器回绕或网卡重置时差值为负，按 0 处理（与 Python 版一致）。
-            double down = (rx >= previous.Value.Rx ? rx - previous.Value.Rx : 0) / elapsedSeconds;
-            double up = (tx >= previous.Value.Tx ? tx - previous.Value.Tx : 0) / elapsedSeconds;
-            return (Math.Max(0, down), Math.Max(0, up));
+                // 计数器回绕或网卡重置时差值为负，按 0 处理（与 Python 版一致）。
+                double down = (rx >= previous.Value.Rx ? rx - previous.Value.Rx : 0) / elapsedSeconds;
+                double up = (tx >= previous.Value.Tx ? tx - previous.Value.Tx : 0) / elapsedSeconds;
+                return (Math.Max(0, down), Math.Max(0, up));
+            }
         }
         catch
         {
