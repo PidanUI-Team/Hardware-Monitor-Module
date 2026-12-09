@@ -39,12 +39,28 @@ public sealed class SamplingService : ISamplingService
 
     private (ulong Idle, ulong Total)? _cpuPrevious;
     private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
-    // GPU 每 3 拍才刷新一次 PDH 查询；其余拍沿用最近一次有效值。
-    private long _tick;
+    // 网卡列表基本静态：只在地址变更时重建，避免每拍重新枚举适配器。
+    private IReadOnlyList<NetworkInterface> _networkInterfaces = [];
     private bool _disposed;
+
+    // 虚拟网卡会把宿主机流量重复计一遍，按描述关键字排除；真实拨号/VPN 流量由物理网卡承载。
+    private static readonly string[] VirtualAdapterKeywords =
+        ["virtual", "hyper-v", "vmware", "virtualbox", "tap-", "pseudo", "loopback", "wan miniport"];
 
     public SamplingService()
     {
+        // 网卡列表先建好，首帧就有有效基线；地址变更时由事件重建。
+        try
+        {
+            RefreshNetworkInterfaces();
+        }
+        catch
+        {
+            // 枚举失败时留空列表，后续 tick 会重试。
+        }
+
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+
         // 首帧先取一次快照，界面初始化时无需等待定时器首拍。
         try
         {
@@ -164,7 +180,7 @@ public sealed class SamplingService : ISamplingService
         }
 
         // 与定时器共用采集入口，但不发布事件，避免界面收到双份更新。
-        if (!_collectGate.Wait(0))
+        if (!TryEnterCollect())
         {
             return GetSnapshot();
         }
@@ -175,7 +191,7 @@ public sealed class SamplingService : ISamplingService
         }
         finally
         {
-            _collectGate.Release();
+            ExitCollect();
         }
     }
 
@@ -220,10 +236,12 @@ public sealed class SamplingService : ISamplingService
                 return null;
             }
 
-            double max = 0;
+            // 全部为 null 表示该拍没有可用数据，必须返回 null 让界面显示 "—"，
+            // 不能退化成 0% 把"计数器失效"当成"显卡空闲"。
+            double? max = null;
             foreach (double? value in _gpuUsages)
             {
-                if (value is double usage && usage > max)
+                if (value is double usage && (max is null || usage > max))
                 {
                     max = usage;
                 }
@@ -265,14 +283,19 @@ public sealed class SamplingService : ISamplingService
 
     public void Stop()
     {
+        Task? worker;
         lock (_gate)
         {
-            StopCore();
+            worker = StopCore();
         }
+
+        // 等待放在锁外：停止期间其它线程（例如界面线程）仍可安全读取缓存值。
+        WaitForWorker(worker);
     }
 
     public void Dispose()
     {
+        Task? worker;
         lock (_gate)
         {
             if (_disposed)
@@ -280,10 +303,13 @@ public sealed class SamplingService : ISamplingService
                 return;
             }
 
-            StopCore();
             _disposed = true;
+            worker = StopCore();
         }
 
+        // 等后台循环真正退出后再释放共享资源；等待放在锁外，不阻塞其它调用方。
+        WaitForWorker(worker);
+        NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         _collectGate.Dispose();
         _gpuProbe.Dispose();
         GC.SuppressFinalize(this);
@@ -325,15 +351,21 @@ public sealed class SamplingService : ISamplingService
             {
                 // 与 Dispose 并发时 timer 可能已被释放，同样按退出处理。
             }
+            finally
+            {
+                // CTS 由后台循环负责释放：停止时只取消，不与仍在等待的 token 抢生命周期。
+                cts.Dispose();
+            }
         }, CancellationToken.None);
     }
 
-    private void StopCore()
+    /// <summary>取消并摘下当前后台循环，返回需要等待的 Task；不等待，避免持锁阻塞 UI 线程。</summary>
+    private Task? StopCore()
     {
         CancellationTokenSource? cts = _cts;
         if (cts is null)
         {
-            return;
+            return null;
         }
 
         _cts = null;
@@ -348,26 +380,31 @@ public sealed class SamplingService : ISamplingService
             // 取消失败时仍继续清理引用。
         }
 
-        cts.Dispose();
-        if (worker is not null)
+        return worker;
+    }
+
+    /// <summary>等待后台循环退出，超时或聚合异常都不阻塞退出清理。</summary>
+    private static void WaitForWorker(Task? worker)
+    {
+        if (worker is null)
         {
-            try
-            {
-                // 等待当前拍结束，避免 Dispose 紧接着释放 _collectGate / _gpuProbe
-                // 时 worker 还停在 CollectCore 里使用这些对象。
-                _ = worker.Wait(TimeSpan.FromSeconds(2));
-            }
-            catch
-            {
-                // 等待超时或聚合异常都不阻塞退出清理。
-            }
+            return;
+        }
+
+        try
+        {
+            _ = worker.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // 超时或聚合异常都不阻塞退出清理。
         }
     }
 
     // ==== 采集入口 ====
     private SampleSnapshot CollectCore()
     {
-        if (!_collectGate.Wait(0))
+        if (!TryEnterCollect())
         {
             SampleSnapshot? cached = Volatile.Read(ref _last);
             if (cached is not null)
@@ -385,15 +422,48 @@ public sealed class SamplingService : ISamplingService
         }
         finally
         {
+            ExitCollect();
+        }
+    }
+
+    /// <summary>抢采集门；与 Dispose 并发时信号量可能已释放，此时按"未抢到"处理。</summary>
+    private bool TryEnterCollect()
+    {
+        try
+        {
+            return _collectGate.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private void ExitCollect()
+    {
+        try
+        {
             _collectGate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 与 Dispose 并发时信号量可能已释放，忽略即可。
+        }
+        catch (SemaphoreFullException)
+        {
+            // 重复释放说明状态已异常，不再放大影响。
         }
     }
 
     /// <summary>调用方必须持有 _collectGate；只刷新当前启用的指标。</summary>
     private SampleSnapshot CollectCoreUnderGate()
     {
-        HashSet<MetricKind> enabled = Volatile.Read(ref _enabledMetrics);
-        long tick = Interlocked.Increment(ref _tick);
+        // 与 SetEnabledMetrics 用同一把锁读取：切换监控项时不会读到"新集合 + 旧差分基准"。
+        HashSet<MetricKind> enabled;
+        lock (_valueGate)
+        {
+            enabled = _enabledMetrics;
+        }
 
         if (enabled.Contains(MetricKind.Cpu))
         {
@@ -422,7 +492,8 @@ public sealed class SamplingService : ISamplingService
             }
         }
 
-        if (enabled.Contains(MetricKind.Gpu) && tick % 3 == 0)
+        // GPU 每拍都查：节流会让 5 秒周期下的显卡读数滞后 15 秒，与"实时监控"的预期不符。
+        if (enabled.Contains(MetricKind.Gpu))
         {
             IReadOnlyList<double?> usages = _gpuProbe.TryGetUtilizations();
             if (usages.Count > 0)
@@ -559,16 +630,27 @@ public sealed class SamplingService : ISamplingService
             long nowTick = Environment.TickCount64;
             ulong rx = 0;
             ulong tx = 0;
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
 
-                IPv4InterfaceStatistics stats = nic.GetIPv4Statistics();
-                rx += (ulong)stats.BytesReceived;
-                tx += (ulong)stats.BytesSent;
+            // 列表由 NetworkAddressChanged 整表替换，这里读引用即可；为空时补建一次。
+            IReadOnlyList<NetworkInterface> interfaces = _networkInterfaces;
+            if (interfaces.Count == 0)
+            {
+                RefreshNetworkInterfaces();
+                interfaces = _networkInterfaces;
+            }
+
+            foreach (NetworkInterface nic in interfaces)
+            {
+                try
+                {
+                    IPv4InterfaceStatistics stats = nic.GetIPv4Statistics();
+                    rx += (ulong)stats.BytesReceived;
+                    tx += (ulong)stats.BytesSent;
+                }
+                catch
+                {
+                    // 网卡可能在枚举之后被拔出：跳过单张卡，不影响其余网卡。
+                }
             }
 
             lock (_valueGate)
@@ -597,6 +679,71 @@ public sealed class SamplingService : ISamplingService
         catch
         {
             return (0, 0);
+        }
+    }
+
+    // ==== 网卡列表 ====
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        try
+        {
+            RefreshNetworkInterfaces();
+        }
+        catch
+        {
+            // 事件在系统线程触发，枚举失败时保留旧列表。
+        }
+    }
+
+    /// <summary>重建参与统计的网卡列表：只保留已连接、非隧道、非虚拟适配器。</summary>
+    private void RefreshNetworkInterfaces()
+    {
+        List<NetworkInterface> counted = [];
+        foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (!IsCountedInterface(nic))
+            {
+                continue;
+            }
+
+            counted.Add(nic);
+        }
+
+        _networkInterfaces = counted;
+    }
+
+    /// <summary>
+    /// 虚拟适配器会把宿主机流量再计一遍（Hyper-V vEthernet 最典型），已断开/隧道网卡只会引入噪声，
+    /// 三者都排除后再做差分，避免网速虚高与回绕。
+    /// </summary>
+    private static bool IsCountedInterface(NetworkInterface nic)
+    {
+        try
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up)
+            {
+                return false;
+            }
+
+            if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+            {
+                return false;
+            }
+
+            string description = nic.Description;
+            foreach (string keyword in VirtualAdapterKeywords)
+            {
+                if (description.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 }

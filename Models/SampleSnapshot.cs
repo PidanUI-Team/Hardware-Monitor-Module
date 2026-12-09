@@ -24,10 +24,11 @@ public sealed record SampleSnapshot(
                 return null;
             }
 
-            double max = 0;
+            // 有卡但该拍全部无数据（驱动重置 / 计数器空窗）时要保持 null，不能退化成 0。
+            double? max = null;
             foreach (double? value in GpuUsages)
             {
-                if (value is double v && v > max)
+                if (value is double v && (max is null || v > max))
                 {
                     max = v;
                 }
