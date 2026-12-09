@@ -32,21 +32,6 @@ public sealed class DeviceInfoService : IDeviceInfoService
         }
     }
 
-    // 显存按注册表实际存储形态解析：常见为 REG_QWORD，部分驱动写成 8 字节小端
-    // REG_BINARY（此前只认 REG_QWORD 会导致多卡机型按 0 参与排序、选错显卡），少数为 DWORD。
-    private static long ReadVramBytes(RegistryKey key)
-    {
-        object? value = key.GetValue("HardwareInformation.qwMemorySize");
-        return value switch
-        {
-            long qword => qword,
-            int dword => dword,
-            byte[] bytes when bytes.Length == 8 => BitConverter.ToInt64(bytes, 0),
-            byte[] bytes when bytes.Length == 4 => BitConverter.ToInt32(bytes, 0),
-            _ => 0,
-        };
-    }
-
     private static IReadOnlyList<string> ReadGpuNames()
     {
         // 首选 DXGI 适配器目录：顺序与占用率数组（GpuUsages）同源同序，名称可直接对应。
