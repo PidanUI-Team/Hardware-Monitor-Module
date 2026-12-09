@@ -5,7 +5,7 @@
 - 目标框架：`net10.0-windows`，C# 14
 - 依赖：仅 .NET 基础类库与系统 DLL（`kernel32.dll` / `pdh.dll`），**零 NuGet 依赖**
 - 平台：仅 Windows，类型标注 `[SupportedOSPlatform("windows")]`；当前在 x64 上验证
-- 版本：在 `AssemblyInfo.cs` 中集中维护；csproj 已关闭 SDK 版本属性自动生成
+- 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.0.1.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
 
 ## 提供的指标
 
@@ -25,7 +25,9 @@
 | `At` | `DateTimeOffset` | 采样时刻 | 本地时钟 |
 | `Uptime` | `TimeSpan` | **系统**开机时长（非进程运行时长） | `Environment.TickCount64` |
 
-GPU 利用率按实例名中的 LUID 归属到 DXGI 硬件适配器，多显卡机器每块卡一个独立值（`GpuUsages`，顺序与 `IDeviceInfoService.GpuNames` 一致）；单卡兼容旧口径可读 `MaxGpuUsage`。**不依赖 NVIDIA 驱动，也不读取温度**。为降低 PDH 查询开销，GPU 每 3 次采样才发起一次 PDH 查询，其余帧沿用最近一次有效值——快照始终携带可显示的 GPU 数据；拿到了数据但全部进程都是 0% 时返回 `0`，与计数器缺失（空列表）不同，空闲时不会再显示为无数据。调用方在 `GpuUsages[i]` 为 `null` 时（该拍该卡无引擎实例）显示占位符即可。
+GPU 利用率按实例名中的 LUID 归属到 DXGI 硬件适配器，多显卡机器每块卡一个独立值（`GpuUsages`，顺序与 `IDeviceInfoService.GpuNames` 一致）；单卡兼容旧口径可读 `MaxGpuUsage`，它是各卡可用值中的最大值，**所有卡都没有数据时为 `null`，不会伪装成 0%**。**不依赖 NVIDIA 驱动，也不读取温度**。
+
+GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`（真实的空闲态），该拍没有引擎实例的卡返回 `null`，整个计数器不可用时 `GpuUsages` 为空列表，调用方按占位符显示即可。实例名解析直接在 PDH 返回缓冲上切片，`(LUID, 引擎类型)` 聚合表走 `stackalloc`，格式化缓冲逐拍复用——这一路不再有逐实例的字符串、字典与缓冲分配。
 
 `MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
 
@@ -99,7 +101,7 @@ SampleSnapshot fresh = sampling.CollectOnce();  // 同步采集一次，更新�
 Console.WriteLine(Format(fresh));
 
 static string Format(SampleSnapshot s) =>
-    $"CPU {s.CpuUsage:P0} · GPU {(s.GpuUsage is { } g ? g.ToString("P0") : "—")}";
+    $"CPU {s.CpuUsage:P0} · GPU {(s.MaxGpuUsage is { } g ? g.ToString("P0") : "—")}";
 ```
 
 构造函数会先同步采一帧填充缓存，因此正常情况下 `GetSnapshot()` 不会为空；若首帧采集全部失败，它会抛出 `InvalidOperationException`，调用方应做好兜底。
@@ -119,7 +121,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 - **三种入口共用一条采集路径**：`SampleUpdated`、`GetSnapshot()`、`CollectOnce()` 最终都走同一个 `CollectCore()`，内部用信号量防重入，避免 PDH 查询与差分状态被并发推进。
 - **周期**：默认 1 秒；`Interval` 接受 1~5 秒，超出范围钳到 1 秒。修改周期时若服务正在运行，会先停旧定时器再启新定时器。
 - **容错**：单拍失败只触发 `MonitorFaulted`，不影响后续采样；各指标读取失败时降级为 `0` 或 `null`，不弹窗、不中断进程。
-- **生命周期**：`Start()` 幂等；`Stop()` 在未启动时安全；`Dispose()` 会停止后台任务并释放 PDH 查询句柄，服务停止后不再读取计数器。
+- **生命周期**：`Start()` 幂等；`Stop()` 在未启动时安全；`Dispose()` 会停止后台任务并释放 PDH 查询句柄，服务停止后不再读取计数器。`Stop()` / `Dispose()` 不会在调用线程上等待采样循环结束（等待发生在锁外且有上限），因此从 UI 线程调用也不会卡住界面。
 - **不持久化**：模块不写任何配置文件，刷新频率等设置由调用方自行保存。
 
 ## 目录结构
@@ -140,7 +142,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 ## 已知限制
 
 - 仅支持 Windows；未在 ARM64 上验证。
-- 磁盘 / 网络为汇总值：不区分单块磁盘、单张网卡；网络只统计 IPv4 字节数（排除回环网卡），不含 IPv6。
+- 磁盘 / 网络为汇总值：不区分单块磁盘、单张网卡；网络只统计 IPv4 字节数，排除回环、虚拟、隧道与未连接网卡（网卡列表在 `NetworkAddressChanged` 时重建），不含 IPv6。
 - GPU 只有总利用率，不提供温度、显存占用或单进程细分；PDH 实例缺失的卡该拍为 `null`。
 - PDH `GPU Engine` 计数器缺失时静默降级为空列表，调用方需显示为“—”。
 - 默认按 1~5 秒采样；更短的周期需要自行修改 `Interval` 的钳制范围。
