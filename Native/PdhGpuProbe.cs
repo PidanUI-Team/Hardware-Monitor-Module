@@ -8,8 +8,17 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
     private const uint PdhFmtDouble = 0x200;
     private const string CounterPath = @"\GPU Engine(*)\Utilization Percentage";
 
+    // native 返回异常超大值时直接放弃，避免误分配大内存。
+    private const uint MaxBufferBytes = 16 * 1024 * 1024;
+
+    // (适配器, 引擎类型) 聚合表的定长容量：常见机器 8 卡 × 8 引擎以内；溢出时多余条目丢弃。
+    private const int MaxEngineBuckets = 96;
+
     private nint _query;
     private nint _counter;
+
+    // 复用的格式化缓冲：采样由采集门串行化，同一时刻只有一条线程在用，无需每拍重新分配。
+    private byte[] _buffer = [];
 
     public PdhGpuProbe()
     {
@@ -40,21 +49,6 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         }
     }
 
-    public double? TryGetUtilization()
-    {
-        IReadOnlyList<double?> perAdapter = TryGetUtilizations();
-        double max = 0;
-        foreach (double? value in perAdapter)
-        {
-            if (value is double v && v > max)
-            {
-                max = v;
-            }
-        }
-
-        return perAdapter.Count > 0 ? max : null;
-    }
-
     /// <summary>
     /// 每个物理适配器的利用率，按 PDH 实例名的 phys 索引排列；
     /// 该拍无有效实例的卡为 null，计数器不可用时为空列表。
@@ -80,22 +74,27 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                 return [];
             }
 
-            // 分配上限防御：native 返回异常超大值时直接放弃，避免误分配大内存。
-            const uint maxBufferBytes = 16 * 1024 * 1024;
-            if (size > maxBufferBytes)
+            if (size > MaxBufferBytes)
             {
                 return [];
             }
 
             // 多留 16 字节余量，避免个别版本写满时的越界风险。
-            byte[] buffer = new byte[size + 16];
-            rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out count, buffer);
+            int required = (int)size + 16;
+            if (_buffer.Length < required)
+            {
+                _buffer = new byte[required];
+            }
+
+            rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out count, _buffer);
             if (rc != 0 || count == 0)
             {
                 return [];
             }
 
-            return Parse(buffer, count);
+            // 成功时 PDH 会把 size 回写为实际用量；用它当解析上限，避免读到上一拍的残留字节。
+            int used = (int)Math.Min(size, (uint)_buffer.Length);
+            return Parse(_buffer, used, count);
         }
         catch
         {
@@ -104,31 +103,51 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
     }
 
     /// <summary>PDH GPU Engine 实例名中的 luid_0xHHHHHHHH_0xLLLLLLLL，与 DXGI AdapterLuid 对应。</summary>
-    private static bool TryParseLuid(string name, out ulong luid)
+    private static bool TryParseLuid(ReadOnlySpan<char> name, out ulong luid)
     {
         luid = 0;
-        int pos = name.IndexOf("luid_0x", StringComparison.Ordinal);
+        int pos = name.IndexOf("luid_0x".AsSpan(), StringComparison.Ordinal);
         if (pos < 0)
         {
             return false;
         }
 
         int start = pos + "luid_".Length;
-        int separator = name.IndexOf('_', start);
-        if (separator < 0
-            || !uint.TryParse(name[(start + 2)..separator], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint high))
+        if (start >= name.Length)
+        {
+            return false;
+        }
+
+        int separator = name[start..].IndexOf('_');
+        if (separator < 0)
+        {
+            return false;
+        }
+
+        separator += start;
+        if (separator <= start + 2)
+        {
+            return false;
+        }
+
+        if (!uint.TryParse(name[(start + 2)..separator], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint high))
         {
             return false;
         }
 
         int lowStart = separator + 3;
+        if (lowStart >= name.Length)
+        {
+            return false;
+        }
+
         int end = lowStart;
         while (end < name.Length && Uri.IsHexDigit(name[end]))
         {
             end++;
         }
 
-        if (end <= lowStart
+        if (end == lowStart
             || !uint.TryParse(name[lowStart..end], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint low))
         {
             return false;
@@ -138,27 +157,95 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         return true;
     }
 
-    private static double?[] Parse(byte[] buffer, uint count)
+    /// <summary>把实例名里的 engtype_xxx 归一成稳定的整数键，避免为每个实例分配字符串。</summary>
+    private static int ParseEngineType(ReadOnlySpan<char> name)
+    {
+        int pos = name.IndexOf("engtype_".AsSpan(), StringComparison.Ordinal);
+        if (pos < 0)
+        {
+            return 0;
+        }
+
+        ReadOnlySpan<char> type = name[(pos + "engtype_".Length)..];
+        if (type.StartsWith("3D", StringComparison.Ordinal))
+        {
+            return 1;
+        }
+
+        if (type.StartsWith("Copy", StringComparison.Ordinal))
+        {
+            return 2;
+        }
+
+        if (type.StartsWith("VideoDecode", StringComparison.Ordinal))
+        {
+            return 3;
+        }
+
+        if (type.StartsWith("VideoEncode", StringComparison.Ordinal))
+        {
+            return 4;
+        }
+
+        if (type.StartsWith("VideoProcessing", StringComparison.Ordinal))
+        {
+            return 5;
+        }
+
+        if (type.StartsWith("VideoScaling", StringComparison.Ordinal))
+        {
+            return 6;
+        }
+
+        if (type.StartsWith("Security", StringComparison.Ordinal))
+        {
+            return 7;
+        }
+
+        // 未知引擎类型按名称哈希落桶：同一类型必然落同一桶，只有少见的自定义驱动才可能共桶。
+        return 0x100 | (string.GetHashCode(type) & 0x0F);
+    }
+
+    private static int IndexOfAdapter(IReadOnlyList<(ulong Luid, string Description)> catalog, ulong luid)
+    {
+        for (int i = 0; i < catalog.Count; i++)
+        {
+            if (catalog[i].Luid == luid)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private double?[] Parse(byte[] buffer, int length, uint count)
     {
         // 同一张显卡每个进程一条记录：按 (luid, 引擎类型) 跨进程求和后，
         // 每张卡取引擎最大值；数组按 DXGI 硬件适配器索引排列。
         IReadOnlyList<(ulong Luid, string Description)> catalog = DxgiApi.GetHardwareAdaptersCached();
-        var perAdapterEngine = new Dictionary<(ulong Luid, string Tag), double>();
-        var hasData = new Dictionary<ulong, bool>();
 
         // ==== 解析 PDH 数组 ====
         // 形状校验：条目数与缓冲区长度必须自洽，防止 native 异常返回导致的越界读。
-        if (catalog.Count == 0 || count == 0
-            || (nuint)count * (nuint)sizeof(PdhApi.PdhFmtCounterValueItem) > (nuint)buffer.Length)
+        if (catalog.Count == 0 || count == 0 || length <= 0
+            || (long)count * sizeof(PdhApi.PdhFmtCounterValueItem) > length)
         {
             return [];
         }
 
+        int adapterCount = catalog.Count;
+
+        // 三块临时表都放在栈上：卡数与引擎类型数是小常量，不需要每拍在堆上建字典。
+        Span<double> best = stackalloc double[adapterCount];
+        Span<bool> hasData = stackalloc bool[adapterCount];
+        Span<EngineBucket> buckets = stackalloc EngineBucket[MaxEngineBuckets];
+        int bucketCount = 0;
+
         fixed (byte* raw = buffer)
         {
-            byte* bufferEnd = raw + buffer.Length;
+            byte* bufferEnd = raw + length;
             PdhApi.PdhFmtCounterValueItem* items = (PdhApi.PdhFmtCounterValueItem*)raw;
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < (int)count; i++)
             {
                 PdhApi.PdhFmtCounterValueItem item = items[i];
                 if (item.Value.CStatus != 0)
@@ -179,64 +266,70 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                     continue;
                 }
 
-                // 有界读取：在缓冲区内查找终止符，未找到则视为无效数据。
-                string name = ReadBoundedUnicode((byte*)item.Name, bufferEnd) ?? string.Empty;
-                if (!TryParseLuid(name, out ulong luid))
+                // 有界读取实例名：直接在缓冲区上切片，不再为每个实例复制一个字符串。
+                ReadOnlySpan<char> name = ReadBoundedUnicode((byte*)item.Name, bufferEnd);
+                if (name.IsEmpty || !TryParseLuid(name, out ulong luid))
                 {
                     continue;
                 }
 
-                int typePos = name.IndexOf("engtype_", StringComparison.Ordinal);
-                string tag = typePos >= 0 ? name[typePos..] : name;
+                int adapter = IndexOfAdapter(catalog, luid);
+                if (adapter < 0)
+                {
+                    continue;
+                }
 
-                // 全零也算有效数据：GPU 空闲应返回 0%，而不是与“计数器缺失”混为一谈。
-                hasData[luid] = true;
+                // 全零也算有效数据：GPU 空闲应返回 0%，而不是与"计数器缺失"混为一谈。
+                hasData[adapter] = true;
                 if (value <= 0)
                 {
                     continue;
                 }
 
-                perAdapterEngine[(luid, tag)] = perAdapterEngine.GetValueOrDefault((luid, tag)) + value;
-            }
-        }
-
-        if (catalog.Count == 0)
-        {
-            return [];
-        }
-
-        double?[] result = new double?[catalog.Count];
-        for (int i = 0; i < catalog.Count; i++)
-        {
-            ulong luid = catalog[i].Luid;
-            double sum = 0;
-            bool valid = false;
-            foreach ((ulong keyLuid, string tag) in perAdapterEngine.Keys)
-            {
-                if (keyLuid == luid)
+                int engineType = ParseEngineType(name);
+                bool merged = false;
+                for (int b = 0; b < bucketCount; b++)
                 {
-                    sum = Math.Max(sum, perAdapterEngine[(keyLuid, tag)]);
+                    if (buckets[b].Luid == luid && buckets[b].EngineType == engineType)
+                    {
+                        buckets[b].Sum += value;
+                        merged = true;
+                        break;
+                    }
+                }
+
+                if (!merged && bucketCount < MaxEngineBuckets)
+                {
+                    buckets[bucketCount++] = new EngineBucket { Luid = luid, EngineType = engineType, Sum = value };
                 }
             }
+        }
 
-            if (hasData.TryGetValue(luid, out bool hasValue) && hasValue)
+        for (int i = 0; i < bucketCount; i++)
+        {
+            int adapter = IndexOfAdapter(catalog, buckets[i].Luid);
+            if (adapter >= 0 && buckets[i].Sum > best[adapter])
             {
-                valid = true;
+                best[adapter] = buckets[i].Sum;
             }
+        }
 
-            result[i] = valid ? Math.Min(1.0, sum / 100.0) : null;
+        double?[] result = new double?[adapterCount];
+        for (int i = 0; i < adapterCount; i++)
+        {
+            result[i] = hasData[i] ? Math.Min(1.0, best[i] / 100.0) : null;
         }
 
         return result;
     }
 
     /// <summary>在 [start, end) 范围内读取以 '\0' 结尾的 UTF-16 字符串；
-    /// 终止符缺失或指针未对齐时返回 null，保证不越界。</summary>
-    private static unsafe string? ReadBoundedUnicode(byte* start, byte* end)
+    /// 返回的 span 直接指向 PDH 缓冲区，只在本次解析内有效。</summary>
+    private static ReadOnlySpan<char> ReadBoundedUnicode(byte* start, byte* end)
     {
         if (end - start < sizeof(char) || (nint)start % sizeof(char) != 0)
         {
-            return null;
+            return default;
         }
 
         char* p = (char*)start;
@@ -245,11 +338,11 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         {
             if (*q == '\0')
             {
-                return new string(p, 0, (int)(q - p));
+                return new ReadOnlySpan<char>(p, (int)(q - p));
             }
         }
 
-        return null;
+        return default;
     }
 
     private void DisposeCore()
@@ -276,4 +369,12 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
     }
 
     public void Dispose() => DisposeCore();
+
+    /// <summary>(适配器 LUID, 引擎类型) 的跨进程累加项，值类型以便放在栈上。</summary>
+    private struct EngineBucket
+    {
+        public ulong Luid;
+        public int EngineType;
+        public double Sum;
+    }
 }
