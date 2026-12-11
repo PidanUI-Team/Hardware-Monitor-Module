@@ -5,7 +5,7 @@
 - 目标框架：`net10.0-windows`，C# 14
 - 依赖：仅 .NET 基础类库与系统 DLL（`kernel32.dll` / `pdh.dll`），**零 NuGet 依赖**
 - 平台：仅 Windows，类型标注 `[SupportedOSPlatform("windows")]`；当前在 x64 上验证
-- 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.0.1.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
+- 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.1.0.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
 
 ## 提供的指标
 
@@ -87,7 +87,18 @@ sampling.Stop();
 
 `SampleUpdated` 与 `MonitorFaulted` 都在后台线程触发。WPF / WinForms 调用方必须切回 UI 线程（如 `Dispatcher.InvokeAsync` / `BeginInvoke`）后再更新控件。
 
-### 3. 主动拉取
+### 3. 冻结与恢复
+
+窗口收进托盘、或需要把界面读数定格时，可以临时冻结采样而不销毁服务：
+
+```csharp
+sampling.Freeze();   // 停止后台循环，缓存与最后一次读数保持不动
+sampling.Resume();   // 恢复采样，第一拍不会因跨越冻结时长而出现尖峰
+```
+
+冻结期间 `SampleUpdated` 不再触发，`CollectOnce()` 直接返回冻结前的那一帧，`GetSnapshot()` 也仍然可读——界面上呈现的就是"定格"效果。二者都幂等，重复调用无副作用。
+
+### 4. 主动拉取
 
 ```csharp
 using MonitorModule;
@@ -106,7 +117,7 @@ static string Format(SampleSnapshot s) =>
 
 构造函数会先同步采一帧填充缓存，因此正常情况下 `GetSnapshot()` 不会为空；若首帧采集全部失败，它会抛出 `InvalidOperationException`，调用方应做好兜底。
 
-### 4. 依赖注入
+### 5. 依赖注入
 
 模块本身不强制任何容器，但可以透明地交给 DI 管理。本仓库的 WPF 应用即采用单例注册：
 
@@ -122,6 +133,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 - **周期**：默认 1 秒；`Interval` 接受 1~5 秒，超出范围钳到 1 秒。修改周期时若服务正在运行，会先停旧定时器再启新定时器。
 - **容错**：单拍失败只触发 `MonitorFaulted`，不影响后续采样；各指标读取失败时降级为 `0` 或 `null`，不弹窗、不中断进程。
 - **生命周期**：`Start()` 幂等；`Stop()` 在未启动时安全；`Dispose()` 会停止后台任务并释放 PDH 查询句柄，服务停止后不再读取计数器。`Stop()` / `Dispose()` 不会在调用线程上等待采样循环结束（等待发生在锁外且有上限），因此从 UI 线程调用也不会卡住界面。
+- **冻结**：`Freeze()` / `Resume()` 幂等；冻结只会掐掉后台循环，不释放 PDH 句柄，也不改写缓存，所以恢复代价很低。恢复仅对"冻结前确实在运行"的实例生效，从未 `Start()` 过的实例不会被 `Resume()` 拉起；`Start()` 在冻结期间也不会抢占，冻结只能由 `Resume()` 解除。冻结与恢复都会清空 CPU / 网速差分基准，避免把冻结时长计入平均速率。
 - **不持久化**：模块不写任何配置文件，刷新频率等设置由调用方自行保存。
 
 ## 目录结构

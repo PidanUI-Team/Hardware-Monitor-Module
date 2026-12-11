@@ -50,6 +50,21 @@ public interface ISamplingService : IDisposable
     /// <summary>读取最近一次网速（字节/秒）。</summary>
     (double DownloadBytesPerSecond, double UploadBytesPerSecond) GetNetworkRate();
 
+    /// <summary>是否已冻结。冻结期间不采集、不推送事件，缓存读数保持为最后一帧。</summary>
+    bool IsFrozen { get; }
+
+    /// <summary>
+    /// 冻结采样：停止后台循环，但保留缓存与最后一次读数，<c>CollectOnce()</c> 也改为直接返回缓存。
+    /// 典型用途是窗口收进托盘、或遇到无法恢复的错误后需要把界面定格。可重复调用。
+    /// </summary>
+    void Freeze();
+
+    /// <summary>
+    /// 解除冻结：只有冻结前正在运行的服务才会重新启动采样，从未启动过的实例不会被拉起来。
+    /// 恢复时清空差分基准，第一拍不会出现把冻结时长算进去的尖峰。未冻结时无操作。
+    /// </summary>
+    void Resume();
+
     void Start();
     void Stop();
 }

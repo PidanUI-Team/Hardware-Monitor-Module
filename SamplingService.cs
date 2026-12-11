@@ -24,6 +24,11 @@ public sealed class SamplingService : ISamplingService
     private Task? _worker;
     private TimeSpan _interval = TimeSpan.FromSeconds(1);
 
+    // 冻结期间不推进采样、不发事件，但缓存原样保留，界面继续显示最后一帧读数。
+    private bool _frozen;
+    // 冻结前是否在跑：只有"冻结过的运行中服务"才允许恢复，避免把从未启动的实例拉起来。
+    private bool _frozenWasRunning;
+
     // 默认全部启用；ConfigService 会在初始化后按用户配置覆盖。
     private HashSet<MetricKind> _enabledMetrics = Enum.GetValues<MetricKind>().ToHashSet();
 
@@ -157,6 +162,14 @@ public sealed class SamplingService : ISamplingService
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+
+            // 冻结期间只重置差分基准：绝不在冻结状态下把后台循环重新拉起来。
+            if (_frozen)
+            {
+                ResetDifferentialBaselines();
+                return;
+            }
+
             // 尚未启动时无需重启；启动后先停旧 PeriodicTimer 再起新定时器。
             if (_cts is null)
             {
@@ -177,6 +190,12 @@ public sealed class SamplingService : ISamplingService
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+
+            // 冻结期间禁止主动采集，否则界面会拿到"冻结之后"的新数值。
+            if (_frozen && Volatile.Read(ref _last) is { } frozenSnapshot)
+            {
+                return frozenSnapshot;
+            }
         }
 
         // 与定时器共用采集入口，但不发布事件，避免界面收到双份更新。
@@ -267,12 +286,80 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
+    public bool IsFrozen
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _frozen;
+            }
+        }
+    }
+
+    public void Freeze()
+    {
+        Task? worker;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_frozen)
+            {
+                return;
+            }
+
+            // 记录冻结前的运行状态：从未启动的实例被冻结后，恢复时也不能凭空开始采样。
+            _frozenWasRunning = _cts is not null;
+            _frozen = true;
+            worker = StopCore();
+        }
+
+        // 等待放在锁外：冻结可能由界面线程触发，不能让后台循环的收尾阻塞 UI。
+        WaitForWorker(worker);
+    }
+
+    public void Resume()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_frozen)
+            {
+                return;
+            }
+
+            bool restart = _frozenWasRunning;
+            _frozen = false;
+            _frozenWasRunning = false;
+
+            // 冻结期间累计的差值没有意义，基准必须清空，恢复后第一拍才不会出现尖峰。
+            ResetDifferentialBaselines();
+
+            if (restart && _cts is null)
+            {
+                StartCore();
+            }
+        }
+    }
+
+    /// <summary>清空 CPU / 网速的差分基准，让下一次采集重新取基线而不是跨越冻结时长计算。</summary>
+    private void ResetDifferentialBaselines()
+    {
+        lock (_valueGate)
+        {
+            _cpuPrevious = null;
+            _networkPrevious = null;
+        }
+    }
+
     public void Start()
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_cts is not null)
+
+            // 冻结状态下不允许被 Start 拉起，恢复只能走 Resume。
+            if (_cts is not null || _frozen)
             {
                 return;
             }
@@ -331,6 +418,12 @@ public sealed class SamplingService : ISamplingService
             {
                 while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
                 {
+                    // 冻结与取消之间可能有一拍已经到点：此时直接丢弃，保证冻结后不再有事件进入界面。
+                    if (IsFrozen)
+                    {
+                        continue;
+                    }
+
                     try
                     {
                         SampleSnapshot snapshot = CollectCore();
