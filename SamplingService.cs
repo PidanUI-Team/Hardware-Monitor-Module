@@ -37,6 +37,9 @@ public sealed class SamplingService : ISamplingService
     private double _memoryUsage;
     private double _diskUsage;
     private IReadOnlyList<double?> _gpuUsages = [];
+    // 曾采到有效值的 GPU 索引，单调累积：单拍空闲无引擎实例不代表该卡降级，不能据此拉黑。
+    private readonly HashSet<int> _activeGpuIndices = [];
+    private int _gpuActiveRevision;
     private float? _batteryPercent;
     private bool _isCharging;
     private double _networkDown;
@@ -243,6 +246,32 @@ public sealed class SamplingService : ISamplingService
         lock (_valueGate)
         {
             return _gpuUsages;
+        }
+    }
+
+    public IReadOnlyList<int> ActiveGpuIndices
+    {
+        get
+        {
+            lock (_valueGate)
+            {
+                // 返回排序快照，避免把可变集合暴露给界面；顺序稳定便于与目录索引对应。
+                int[] indices = new int[_activeGpuIndices.Count];
+                _activeGpuIndices.CopyTo(indices);
+                Array.Sort(indices);
+                return indices;
+            }
+        }
+    }
+
+    public int GpuActiveRevision
+    {
+        get
+        {
+            lock (_valueGate)
+            {
+                return _gpuActiveRevision;
+            }
         }
     }
 
@@ -594,6 +623,14 @@ public sealed class SamplingService : ISamplingService
                 lock (_valueGate)
                 {
                     _gpuUsages = usages;
+                    // 记录曾给出有效值的卡；空拍（全 null）不新增，也不撤销既有记录。
+                    for (int i = 0; i < usages.Count; i++)
+                    {
+                        if (usages[i].HasValue && _activeGpuIndices.Add(i))
+                        {
+                            _gpuActiveRevision++;
+                        }
+                    }
                 }
             }
         }

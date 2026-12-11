@@ -44,6 +44,17 @@ public interface ISamplingService : IDisposable
     /// <summary>读取最近一次全部 GPU 中的最大利用率；无数据时为 null。</summary>
     double? GetMaxGpuUsage();
 
+    /// <summary>
+    /// 曾经采到有效占用率的 GPU 索引（按适配器目录索引，升序、单调累积）。
+    /// DXGI 目录可能列出两块同名卡，其中只有一块在 PDH 里有引擎实例，另一块恒为 null；
+    /// 该集合让界面只展示能正常采样的卡。用"曾有效"而非"当前有效"是因为单拍可能因空闲无实例，
+    /// 累积口径避免下拉项逐拍闪现。空集合表示尚无有效采样（计数器未就绪），界面应回退展示全部。
+    /// </summary>
+    IReadOnlyList<int> ActiveGpuIndices { get; }
+
+    /// <summary>有效 GPU 集合的修订号；新增有效索引时自增，供界面按需重建列表。</summary>
+    int GpuActiveRevision { get; }
+
     /// <summary>读取最近一次电池状态；无电池时百分比为 null。</summary>
     (float? Percent, bool Charging) GetBattery();
 
