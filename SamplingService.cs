@@ -15,6 +15,7 @@ namespace MonitorModule;
 public sealed class SamplingService : ISamplingService
 {
     private readonly Lock _gate = new();
+    private readonly Lock _publishGate = new();
     private readonly SemaphoreSlim _collectGate = new(1, 1);
     private readonly PdhGpuProbe _gpuProbe = new();
     private readonly object _valueGate = new();
@@ -25,7 +26,8 @@ public sealed class SamplingService : ISamplingService
     private TimeSpan _interval = TimeSpan.FromSeconds(1);
 
     // 冻结期间不推进采样、不发事件，但缓存原样保留，界面继续显示最后一帧读数。
-    private bool _frozen;
+    // volatile：采样循环在发布事件前跨线程读取，配合 _publishGate 确保冻结返回后不再有新事件。
+    private volatile bool _frozen;
     // 冻结前是否在跑：只有"冻结过的运行中服务"才允许恢复，避免把从未启动的实例拉起来。
     private bool _frozenWasRunning;
 
@@ -95,21 +97,34 @@ public sealed class SamplingService : ISamplingService
         set
         {
             // ==== 周期变更 ====
-            // 先停旧定时器再起新定时器，避免两个 PeriodicTimer 同时推进差分状态。
+            // 先停旧循环并等待它真正退出，再起新循环，避免新旧两个 PeriodicTimer 短时并存重复采样。
+            Task? worker = null;
+            bool wasRunning;
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                bool wasRunning = _cts is not null;
+                wasRunning = _cts is not null;
                 if (wasRunning)
                 {
-                    StopCore();
+                    worker = StopCore();
                 }
 
                 _interval = value < TimeSpan.FromSeconds(1) || value > TimeSpan.FromSeconds(5)
                     ? TimeSpan.FromSeconds(1)
                     : value;
+            }
 
-                if (wasRunning)
+            if (!wasRunning)
+            {
+                return;
+            }
+
+            WaitForWorker(worker);
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                // 等待期间可能被冻结或停止：只在其仍处于运行态时重新拉起。
+                if (!_frozen && _cts is null)
                 {
                     StartCore();
                 }
@@ -162,6 +177,7 @@ public sealed class SamplingService : ISamplingService
 
     public void ResetClock()
     {
+        Task? worker = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -173,14 +189,24 @@ public sealed class SamplingService : ISamplingService
                 return;
             }
 
-            // 尚未启动时无需重启；启动后先停旧 PeriodicTimer 再起新定时器。
+            // 尚未启动时无需重启；启动后先停旧 PeriodicTimer，等待退出后再起新定时器。
             if (_cts is null)
             {
                 return;
             }
 
-            StopCore();
-            StartCore();
+            worker = StopCore();
+        }
+
+        // 等待放在锁外，避免阻塞 UI 线程；也避免新旧两个循环同时推进差分基准。
+        WaitForWorker(worker);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_frozen && _cts is null)
+            {
+                StartCore();
+            }
         }
     }
 
@@ -345,6 +371,11 @@ public sealed class SamplingService : ISamplingService
 
         // 等待放在锁外：冻结可能由界面线程触发，不能让后台循环的收尾阻塞 UI。
         WaitForWorker(worker);
+
+        // 与发布临界区同步：即便旧循环刚采完一拍，也保证 Freeze 返回后不会再派发 SampleUpdated。
+        lock (_publishGate)
+        {
+        }
     }
 
     public void Resume()
@@ -456,12 +487,22 @@ public sealed class SamplingService : ISamplingService
                     try
                     {
                         SampleSnapshot snapshot = CollectCore();
-                        SampleUpdated?.Invoke(this, new SampleUpdatedEventArgs(snapshot));
+                        // 与 Freeze 的发布临界区互斥：已进入采集的一拍若在冻结时刚完成，不再派发事件。
+                        lock (_publishGate)
+                        {
+                            if (!_frozen)
+                            {
+                                SampleUpdated?.Invoke(this, new SampleUpdatedEventArgs(snapshot));
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
                         // 单拍失败不影响后续采样，也不弹窗打断用户。
-                        MonitorFaulted?.Invoke(this, new MonitorFaultedEventArgs("采样", ex));
+                        if (!_frozen)
+                        {
+                            MonitorFaulted?.Invoke(this, new MonitorFaultedEventArgs("采样", ex));
+                        }
                     }
                 }
             }
