@@ -3,7 +3,7 @@
 一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 型号名属于静态信息，不随采样快照推送，需要时通过 `IDeviceInfoService` 单独获取。
 
 - 目标框架：`net10.0-windows10.0.19041.0`，C# 14
-- 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）+ Windows SDK 自带的 WinRT 投影（蓝牙/Wi‑Fi 无线电）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `winmm.dll` 等
+- 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）+ Windows SDK 自带的 WinRT 投影（蓝牙/Wi‑Fi 无线电）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `ole32.dll`（CoreAudio 激活）等，CoreAudio 接口本身走裸指针 vtable 调用
 - 平台：Windows 10 (10240) 及以上（`[SupportedOSPlatform("windows10.0.10240")]`，蓝牙/Wi‑Fi 的 WinRT 无线电 API 要求）；当前在 x64 上验证
 - 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.2.0.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
 - 裁剪 / AOT：已关闭（`IsTrimmable=False`、`IsAotCompatible=False`）——WMI 走反射，无法裁剪或 NativeAOT
@@ -38,12 +38,14 @@ GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`�
 
 | 指标 | 入口 | 取值 | 不可用条件 | 数据来源 |
 | --- | --- | --- | --- | --- |
-| 音量 | `GetVolume()` | 0~1 | 始终可用（无输出设备时返回 0） | `winmm.dll` `waveOutGetVolume`（WAVE_MAPPER 默认输出设备，左右声道平均） |
-| 亮度 | `GetBrightness()` | 0~1 或 `null` | 无亮度调节设备（台式机外接显示器常见） | WMI `root\WMI` `WmiMonitorBrightness.CurrentBrightness`（`System.Management`） |
+| 音量 | `GetVolume()` | 0~1 | 无默认输出端点（无音频设备的虚拟机/服务器） | CoreAudio `IAudioEndpointVolume.GetMasterVolumeLevelScalar`（`EDataFlow.Render` + `ERole.Console` 默认端点，缓存 5 秒；**不用** `waveOutGetVolume`——Win10/11 上它常恒返回满刻度或“不支持”） |
+| 亮度 | `GetBrightness()` | 0~1 或 `null` | 无亮度调节设备（台式机外接显示器常见） | WMI `root\WMI` `WmiMonitorBrightness.CurrentBrightness`（`System.Management`，searcher 复用，异常时丢弃重建） |
 | 蓝牙开关 | `GetBluetoothOn()` | `bool?` | 无蓝牙无线电 | WinRT `Windows.Devices.Radios.Radio`（`Kind == Bluetooth`，`State == On`） |
 | Wi‑Fi 开关 | `GetWifiOn()` | `bool?` | 无无线网卡 | 同一次 `Radio.GetRadiosAsync()`（`Kind == WiFi`，`State == On`） |
 
-蓝牙 / Wi‑Fi 只取开/关状态。能力探测在 `SamplingService` 构造时完成，不依赖 `EnabledMetrics`；启用后每拍读取，蓝牙与 Wi‑Fi 共用一次 `Radio.GetRadiosAsync()`。
+蓝牙 / Wi‑Fi 只取开/关状态。能力探测不依赖 `EnabledMetrics`，但**不在构造期执行**（WMI 与 WinRT 探测会拖慢启动）：构造期只采一次电池，之后由后台采样线程每 30 秒重探一次，结果变化时抛 `AvailabilityChanged`，UI 据此增删列、刷新置灰。可用性是三态 `MetricAvailability { Unknown, Available, Unavailable }`，`Unknown` 按可用返回——探测失败时宁可让用户手动打开看到“—”，也不把功能永久藏起来。
+
+采集按「已启用 且 `IsMetricAvailable`」门控：不可用或被隐藏的指标不会每秒白跑。无线电读取带 1 秒超时（超时那一拍直接放弃，不让卡死的无线电服务拖住整条采样循环），读到与超时后拿到的 `Radio` 都会释放底层对象引用，避免 RCW 堆积。
 
 ## 硬件型号名称
 
@@ -90,6 +92,8 @@ sampling.SampleUpdated += (_, e) =>
 };
 sampling.MonitorFaulted += (_, e) =>
     Console.Error.WriteLine($"[{e.Source}] {e.Exception.Message}");
+sampling.AvailabilityChanged += (_, _) =>
+    Console.WriteLine("硬件能力变化：可重新查询 IsMetricAvailable() 增删监控列");
 
 sampling.Interval = TimeSpan.FromSeconds(2); // 有效范围 1~5 秒，超出钳到 1 秒
 sampling.Start();                            // 幂等，重复调用无副作用
@@ -99,7 +103,7 @@ sampling.Start();                            // 幂等，重复调用无副作�
 sampling.Stop();
 ```
 
-`SampleUpdated` 与 `MonitorFaulted` 都在后台线程触发。WPF / WinForms 调用方必须切回 UI 线程（如 `Dispatcher.InvokeAsync` / `BeginInvoke`）后再更新控件。
+`SampleUpdated`、`MonitorFaulted` 与 `AvailabilityChanged` 都在后台线程触发。WPF / WinForms 调用方必须切回 UI 线程（如 `Dispatcher.InvokeAsync` / `BeginInvoke`）后再更新控件。
 
 ### 3. 冻结与恢复
 
@@ -159,12 +163,12 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
 | `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
-| `Native/AudioApi.cs` | `winmm.dll` 主音量读取（`waveOutGetVolume`） |
+| `Native/AudioEndpointApi.cs` | CoreAudio `IAudioEndpointVolume` 主音量读取（vtable 裸指针调用，端点缓存 5 秒） |
 | `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 程序集版本与平台声明 |
 
-系统 API 全部使用源生成的 `[LibraryImport]`（`byte[]` 缓冲为 blittable，生成器钉住数组直传指针，零运行时编组）。互操作层带防御性校验：COM 句柄/虚表/函数指针非空才调用、PDH 返回缓冲做形状与分配上限校验、实例名指针限界内读取。
+系统 API 全部使用源生成的 `[LibraryImport]`，参数尽量用裸指针：`byte[]` + `[Out]` 会在调用后把整块缓冲再拷回托管数组，指针则让 native 直接写进调用方钉住的复用缓冲，不存在拷贝与数组语义错位。COM（DXGI、CoreAudio）一律手写 vtable 裸指针调用，不使用 `ComImport` 内置互操作——`riid`/`out object` 的运行期编组在部分运行时版本下会按值传递或把接口拆错，表现为 `E_NOINTERFACE` 或读到垃圾值。互操作层带防御性校验：COM 句柄/虚表/函数指针非空才调用、PDH 返回缓冲做形状与分配上限校验、实例名指针限界内读取。
 
 ## 已知限制
 
