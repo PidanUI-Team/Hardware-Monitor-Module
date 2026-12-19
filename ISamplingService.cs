@@ -11,6 +11,12 @@ public interface ISamplingService : IDisposable
     event EventHandler<SampleUpdatedEventArgs>? SampleUpdated;
     event EventHandler<MonitorFaultedEventArgs>? MonitorFaulted;
 
+    /// <summary>
+    /// 硬件能力探测结果发生变化时触发（插入/拔出蓝牙或无线网卡、默认音频端点出现或消失等），
+    /// 可能来自后台线程，订阅方需自行切回界面线程；用于动态增删监控列与刷新设置开关。
+    /// </summary>
+    event EventHandler? AvailabilityChanged;
+
     /// <summary>采样周期，支持 1~5 秒内任意值，超出范围钳到 1 秒；不持久化。</summary>
     TimeSpan Interval { get; set; }
 
@@ -62,8 +68,9 @@ public interface ISamplingService : IDisposable
     (double DownloadBytesPerSecond, double UploadBytesPerSecond) GetNetworkRate();
 
     /// <summary>
-    /// 硬件是否支持该监控项：亮度无可用显示控制、蓝牙/Wi-Fi 无对应无线电时为 false，
+    /// 硬件是否支持该监控项：音量无音频输出端点、亮度无可用显示控制、蓝牙/Wi-Fi 无对应无线电时为 false，
     /// 界面据此隐藏该列并把设置开关置灰；其余指标恒为 true（电池由界面按 GetBattery 判定）。
+    /// 探测在后台按间隔重做，尚未探测成功（Unknown）时按可用返回，不会因一次探测失败把功能永久藏起来。
     /// </summary>
     bool IsMetricAvailable(MetricKind kind);
 

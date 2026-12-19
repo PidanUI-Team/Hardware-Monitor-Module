@@ -54,10 +54,30 @@ public sealed class SamplingService : ISamplingService
     private bool? _bluetoothOn;
     private bool? _wifiOn;
 
-    // 能力探测在构造期完成（与是否启用该监控项无关）：设置面板据此隐藏不可用的列并置灰开关。
-    private readonly bool _brightnessAvailable;
-    private readonly bool _bluetoothAvailable;
-    private readonly bool _wifiAvailable;
+    // 能力探测不在构造期做：构造发生在 App 启动的 UI 线程上，WMI/WinRT 探测会拖慢启动。
+    // 改由后台采样线程按固定间隔重做，Unknown 按"可用"处理，探测失败也不会把功能永久藏起来。
+    private MetricAvailability _volumeAvailability = MetricAvailability.Unknown;
+    private MetricAvailability _brightnessAvailability = MetricAvailability.Unknown;
+    private MetricAvailability _bluetoothAvailability = MetricAvailability.Unknown;
+    private MetricAvailability _wifiAvailability = MetricAvailability.Unknown;
+
+    /// <summary>能力探测节流间隔：热插拔后最迟这么久自动出现/隐藏对应列。</summary>
+    private static readonly TimeSpan AvailabilityProbeInterval = TimeSpan.FromSeconds(30);
+
+    /// <summary>无线电读取超时：蓝牙/Wi-Fi 服务卡死时不能把整条采样循环拖住。</summary>
+    private static readonly TimeSpan RadioReadTimeout = TimeSpan.FromSeconds(1);
+
+    private long _lastAvailabilityProbeTicks;
+    // 亮度 WMI 查询对象复用，避免每拍新建 searcher 与其元数据解析。
+    private ManagementObjectSearcher? _brightnessSearcher;
+
+    /// <summary>硬件能力探测结果；Unknown 表示尚未探测成功，界面上按可用处理。</summary>
+    private enum MetricAvailability
+    {
+        Unknown,
+        Available,
+        Unavailable,
+    }
 
     private (ulong Idle, ulong Total)? _cpuPrevious;
     private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
@@ -83,16 +103,21 @@ public sealed class SamplingService : ISamplingService
 
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
 
-        // 能力探测与是否启用该监控项无关：界面要据此隐藏列、置灰开关，初次打开设置时就得是已知状态。
-        _brightnessAvailable = ReadBrightness() is not null;
-        (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
-        _bluetoothAvailable = bluetoothOn.HasValue;
-        _wifiAvailable = wifiOn.HasValue;
-
-        // 首帧先取一次快照，界面初始化时无需等待定时器首拍。
+        // 首帧只取电池这类廉价指标：界面初始化要靠它判断有没有电池。
+        // 亮度 WMI、无线电与音量端点探测全部推迟到后台采样线程（见 RefreshAvailabilityIfDue），
+        // 否则这里的构造会卡在 App 启动的 UI 线程上。
         try
         {
-            _last = CollectCore();
+            HashSet<MetricKind> allMetrics = _enabledMetrics;
+            _enabledMetrics = [MetricKind.Battery];
+            try
+            {
+                _last = CollectCore();
+            }
+            finally
+            {
+                _enabledMetrics = allMetrics;
+            }
         }
         catch
         {
@@ -102,6 +127,7 @@ public sealed class SamplingService : ISamplingService
 
     public event EventHandler<SampleUpdatedEventArgs>? SampleUpdated;
     public event EventHandler<MonitorFaultedEventArgs>? MonitorFaulted;
+    public event EventHandler? AvailabilityChanged;
 
     public TimeSpan Interval
     {
@@ -359,13 +385,21 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    public bool IsMetricAvailable(MetricKind kind) => kind switch
+    public bool IsMetricAvailable(MetricKind kind)
     {
-        MetricKind.Brightness => _brightnessAvailable,
-        MetricKind.Bluetooth => _bluetoothAvailable,
-        MetricKind.Wifi => _wifiAvailable,
-        _ => true,
-    };
+        lock (_valueGate)
+        {
+            return kind switch
+            {
+                // Unknown 视作可用：探测失败时宁可让用户手动打开看到“—”，也不把功能永久藏起来。
+                MetricKind.Volume => _volumeAvailability != MetricAvailability.Unavailable,
+                MetricKind.Brightness => _brightnessAvailability != MetricAvailability.Unavailable,
+                MetricKind.Bluetooth => _bluetoothAvailability != MetricAvailability.Unavailable,
+                MetricKind.Wifi => _wifiAvailability != MetricAvailability.Unavailable,
+                _ => true,
+            };
+        }
+    }
 
     public double GetVolume()
     {
@@ -515,6 +549,8 @@ public sealed class SamplingService : ISamplingService
         // 等后台循环真正退出后再释放共享资源；等待放在锁外，不阻塞其它调用方。
         WaitForWorker(worker);
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+        _brightnessSearcher?.Dispose();
+        AudioEndpointApi.Reset();
         _collectGate.Dispose();
         _gpuProbe.Dispose();
         GC.SuppressFinalize(this);
@@ -544,6 +580,8 @@ public sealed class SamplingService : ISamplingService
 
                     try
                     {
+                        // 硬件能力探测节流跑在后台线程上：结果变化时抛事件让界面即时增删列。
+                        RefreshAvailabilityIfDue();
                         SampleSnapshot snapshot = CollectCore();
                         // 与 Freeze 的发布临界区互斥：已进入采集的一拍若在冻结时刚完成，不再派发事件。
                         lock (_publishGate)
@@ -754,7 +792,7 @@ public sealed class SamplingService : ISamplingService
             }
         }
 
-        if (enabled.Contains(MetricKind.Volume))
+        if (enabled.Contains(MetricKind.Volume) && IsMetricAvailable(MetricKind.Volume))
         {
             double volume = ReadVolume();
             lock (_valueGate)
@@ -763,7 +801,7 @@ public sealed class SamplingService : ISamplingService
             }
         }
 
-        if (enabled.Contains(MetricKind.Brightness))
+        if (enabled.Contains(MetricKind.Brightness) && IsMetricAvailable(MetricKind.Brightness))
         {
             double? brightness = ReadBrightness();
             lock (_valueGate)
@@ -772,18 +810,20 @@ public sealed class SamplingService : ISamplingService
             }
         }
 
-        if (enabled.Contains(MetricKind.Bluetooth) || enabled.Contains(MetricKind.Wifi))
+        bool wantsBluetooth = enabled.Contains(MetricKind.Bluetooth) && IsMetricAvailable(MetricKind.Bluetooth);
+        bool wantsWifi = enabled.Contains(MetricKind.Wifi) && IsMetricAvailable(MetricKind.Wifi);
+        if (wantsBluetooth || wantsWifi)
         {
             // 一次原无线电快照同时服务于蓝牙与 Wi-Fi：两者状态来自同一个 Radio.GetRadiosAsync 结果。
             (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
             lock (_valueGate)
             {
-                if (enabled.Contains(MetricKind.Bluetooth))
+                if (wantsBluetooth)
                 {
                     _bluetoothOn = bluetoothOn;
                 }
 
-                if (enabled.Contains(MetricKind.Wifi))
+                if (wantsWifi)
                 {
                     _wifiOn = wifiOn;
                 }
@@ -947,40 +987,76 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    /// <summary>读取系统主音量（0~1）；无音频输出设备或读取失败时为 0。</summary>
-    private static double ReadVolume()
+    /// <summary>
+    /// 按固定间隔重做硬件能力探测（音量端点、亮度 WMI、无线电），界面据此隐藏列并置灰开关。
+    /// 只在后台采样线程调用：WMI 与 WinRT 探测都不该出现在 UI 线程上。
+    /// </summary>
+    private void RefreshAvailabilityIfDue()
     {
-        try
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastAvailabilityProbeTicks)
+            < (long)AvailabilityProbeInterval.TotalMilliseconds)
         {
-            if (AudioApi.WaveOutGetNumDevs() == 0)
-            {
-                return 0;
-            }
-
-            if (AudioApi.WaveOutGetVolume(0, out uint raw) != 0)
-            {
-                return 0;
-            }
-
-            // 低 16 位左声道、高 16 位右声道，各按 0xFFFF 线性映射到 0~1 后取平均。
-            double left = (raw & 0xFFFF) / 65535.0;
-            double right = ((raw >> 16) & 0xFFFF) / 65535.0;
-            return Math.Clamp((left + right) / 2, 0, 1);
+            return;
         }
-        catch
+
+        Interlocked.Exchange(ref _lastAvailabilityProbeTicks, now);
+
+        // 探测本身不持锁：WMI/无线电可能耗时，不能挡住界面读缓存值。
+        MetricAvailability volume = AudioEndpointApi.HasRenderEndpoint
+            ? MetricAvailability.Available
+            : MetricAvailability.Unavailable;
+        MetricAvailability brightness = ReadBrightness() is not null
+            ? MetricAvailability.Available
+            : MetricAvailability.Unavailable;
+        (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
+        MetricAvailability bluetooth = bluetoothOn.HasValue
+            ? MetricAvailability.Available
+            : MetricAvailability.Unavailable;
+        MetricAvailability wifi = wifiOn.HasValue
+            ? MetricAvailability.Available
+            : MetricAvailability.Unavailable;
+
+        bool changed = false;
+        lock (_valueGate)
         {
-            return 0;
+            changed |= SetAvailability(ref _volumeAvailability, volume);
+            changed |= SetAvailability(ref _brightnessAvailability, brightness);
+            changed |= SetAvailability(ref _bluetoothAvailability, bluetooth);
+            changed |= SetAvailability(ref _wifiAvailability, wifi);
+        }
+
+        if (changed)
+        {
+            // 可能在后台线程触发，订阅方需自行切回界面线程。
+            AvailabilityChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
+    private static bool SetAvailability(ref MetricAvailability field, MetricAvailability value)
+    {
+        if (field == value)
+        {
+            return false;
+        }
+
+        field = value;
+        return true;
+    }
+
+    /// <summary>读取系统主音量（0~1）；无音频输出设备或读取失败时为 0。</summary>
+    private static double ReadVolume()
+        => AudioEndpointApi.TryGetMasterVolume(out double volume) ? volume : 0;
+
     /// <summary>读取当前屏幕亮度（0~1）；WMI 无亮度实例（典型为台式机外接显示器）时为 null。</summary>
-    private static double? ReadBrightness()
+    private double? ReadBrightness()
     {
         try
         {
-            using ManagementObjectSearcher searcher = new(
+            // 复用同一个 searcher：WMI 的每拍查询仍要走一次，但省掉对象构造与元数据解析。
+            _brightnessSearcher ??= new ManagementObjectSearcher(
                 "root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
-            using ManagementObjectCollection results = searcher.Get();
+            using ManagementObjectCollection results = _brightnessSearcher.Get();
             foreach (ManagementBaseObject item in results)
             {
                 using (item)
@@ -995,7 +1071,9 @@ public sealed class SamplingService : ISamplingService
         }
         catch
         {
-            // WMI 提供程序缺失（台式机通常没有 WmiMonitorBrightness）时返回 null，视为不具备亮度调节能力。
+            // 提供程序缺失或对象已失效：丢掉缓存的 searcher，下一拍重建，避免一直复用坏对象。
+            _brightnessSearcher?.Dispose();
+            _brightnessSearcher = null;
         }
 
         return null;
@@ -1003,34 +1081,80 @@ public sealed class SamplingService : ISamplingService
 
     /// <summary>
     /// 读取蓝牙/Wi-Fi 无线电开关状态：null 表示该种类硬件不存在（不可用）。
-    /// Radio 是 WinRT API；放到线程池执行避免在 UI 线程的同步上下文下同步等待造成死锁。
+    /// Radio 是 WinRT API，放到线程池执行避免在同步上下文下死锁；同时给 1 秒超时——
+    /// 无线电服务卡死时本拍直接放弃，不会把整条采样循环永久拖住。
     /// </summary>
     private static (bool? BluetoothOn, bool? WifiOn) ReadRadios()
     {
-        bool? bluetooth = null;
-        bool? wifi = null;
+        Task<IReadOnlyList<Radio>> task = Task.Run(async () => await Radio.GetRadiosAsync());
         try
         {
-            IReadOnlyList<Radio> radios = Task.Run(async () => await Radio.GetRadiosAsync())
-                .GetAwaiter().GetResult();
-            foreach (Radio radio in radios)
+            if (!task.Wait(RadioReadTimeout))
             {
-                if (radio.Kind == RadioKind.Bluetooth)
+                // 超时：让后台任务结束后自行释放拿到的 RCW，避免每拍泄漏一份无线电对象。
+                _ = task.ContinueWith(
+                    static finished => DisposeRadios(finished.IsCompletedSuccessfully ? finished.Result : null),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return (null, null);
+            }
+
+            IReadOnlyList<Radio> radios = task.Result;
+            bool? bluetooth = null;
+            bool? wifi = null;
+            try
+            {
+                foreach (Radio radio in radios)
                 {
-                    bluetooth = radio.State == RadioState.On;
+                    if (radio.Kind == RadioKind.Bluetooth)
+                    {
+                        bluetooth = radio.State == RadioState.On;
+                    }
+                    else if (radio.Kind == RadioKind.WiFi)
+                    {
+                        wifi = radio.State == RadioState.On;
+                    }
                 }
-                else if (radio.Kind == RadioKind.WiFi)
-                {
-                    wifi = radio.State == RadioState.On;
-                }
+
+                return (bluetooth, wifi);
+            }
+            finally
+            {
+                DisposeRadios(radios);
             }
         }
         catch
         {
-            // 无线电服务未启动 / 进程架构与系统不匹配时按无硬件处理，界面隐藏对应列。
+            // 无线电服务未启动 / 权限不足 / 进程架构与系统不匹配时按"未知"处理，界面隐藏或显示“—”。
+            return (null, null);
+        }
+    }
+
+    /// <summary>释放一轮无线电枚举结果：Radio 实现 IClosable，不释放会一直堆积 RCW 直到 GC。</summary>
+    private static void DisposeRadios(IReadOnlyList<Radio>? radios)
+    {
+        if (radios is null)
+        {
+            return;
         }
 
-        return (bluetooth, wifi);
+        foreach (Radio radio in radios)
+        {
+            try
+            {
+                // 这版 WinRT 投影没有把 Radio 的 IClosable 暴露成 IDisposable/Close，
+                // 只能直接释放它底层的对象引用；不释放会一直堆积 RCW 直到 GC。
+                if (radio is WinRT.IWinRTObject winrt)
+                {
+                    winrt.NativeObject.Dispose();
+                }
+            }
+            catch
+            {
+                // 单个对象释放失败不影响本轮读取结果。
+            }
+        }
     }
 
     // ==== 网卡列表 ====
