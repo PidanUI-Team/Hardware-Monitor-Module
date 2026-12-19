@@ -3,6 +3,9 @@
   <PropertyGroup>
     <!-- 亮度采样走 WMI（System.Management 依赖反射）、蓝牙/Wi-Fi 走 WinRT 投影，需指定 Windows SDK 版本。 -->
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- 最低系统要求显式定为 Windows 10 2004（19041），避免因 TFM 变化被静默抬高；
+         主机应用在 19041 以下会被 apphost 拒绝启动，这是有意为之。 -->
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <LangVersion>14.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
