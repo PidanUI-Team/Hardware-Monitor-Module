@@ -4,9 +4,10 @@ using System.Runtime.InteropServices;
 namespace MonitorModule.Native;
 
 // ==== GPU 利用率（PDH） ====
-// 全部使用 LibraryImport 源生成：byte[] 是 blittable，生成器直接钉住数组传指针，
-// 零运行时编组；变长缓冲由调用方两段式分配，与源生成不冲突。
-internal static partial class PdhApi
+// 全部使用 LibraryImport 源生成，参数一律用裸指针：byte[] + [Out] 会让源生成器在调用后
+// 把整块缓冲再拷一遍回托管数组（大于 85KB 还会落 LOH），指针传入则 native 直接写进
+// 调用方钉住的那块内存，既不拷贝也不会因为数组语义产生数据错位。
+internal static unsafe partial class PdhApi
 {
     [LibraryImport("pdh.dll", EntryPoint = "PdhOpenQueryW", StringMarshalling = StringMarshalling.Utf16)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvStdcall)])]
@@ -25,8 +26,7 @@ internal static partial class PdhApi
     internal static partial int CollectQueryData(nint query);
 
     // 两段式变长缓冲：先传 null 探测所需长度，再传实缓冲取数据。
-    // byte[] 是 blittable，源生成器钉住数组直传指针；传 null 时即传 NULL，
-    // 不经过任何运行时反射封送。native 只写不读，显式 [Out] 固化数据方向。
+    // 缓冲以 byte* 传入，由调用方用 fixed 钉住复用的数组，native 只写不读。
     [LibraryImport("pdh.dll", EntryPoint = "PdhGetFormattedCounterArrayW")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvStdcall)])]
     internal static partial int GetFormattedCounterArray(
@@ -34,7 +34,7 @@ internal static partial class PdhApi
         uint format,
         ref uint bufferSize,
         out uint itemCount,
-        [Out] byte[]? buffer);
+        byte* buffer);
 
     // CStatus 在数据联合之前，8 字节对齐使联合从偏移 8 开始，整体 16 字节。
     [StructLayout(LayoutKind.Explicit, Size = 16)]

@@ -86,15 +86,19 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
                 _buffer = new byte[required];
             }
 
-            rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out count, _buffer);
-            if (rc != 0 || count == 0)
+            int used;
+            fixed (byte* raw = _buffer)
             {
-                return [];
-            }
+                rc = PdhApi.GetFormattedCounterArray(_counter, PdhFmtDouble, ref size, out count, raw);
+                if (rc != 0 || count == 0)
+                {
+                    return [];
+                }
 
-            // 成功时 PDH 会把 size 回写为实际用量；用它当解析上限，避免读到上一拍的残留字节。
-            int used = (int)Math.Min(size, (uint)_buffer.Length);
-            return Parse(_buffer, used, count);
+                // 成功时 PDH 会把 size 回写为实际用量；用它当解析上限，避免读到上一拍的残留字节。
+                used = (int)Math.Min(size, (uint)_buffer.Length);
+                return Parse(raw, used, count);
+            }
         }
         catch
         {
@@ -219,7 +223,7 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         return -1;
     }
 
-    private double?[] Parse(byte[] buffer, int length, uint count)
+    private double?[] Parse(byte* raw, int length, uint count)
     {
         // 同一张显卡每个进程一条记录：按 (luid, 引擎类型) 跨进程求和后，
         // 每张卡取引擎最大值；数组按 DXGI 硬件适配器索引排列。
@@ -241,67 +245,64 @@ internal sealed unsafe class PdhGpuProbe : IDisposable
         Span<EngineBucket> buckets = stackalloc EngineBucket[MaxEngineBuckets];
         int bucketCount = 0;
 
-        fixed (byte* raw = buffer)
+        byte* bufferEnd = raw + length;
+        PdhApi.PdhFmtCounterValueItem* items = (PdhApi.PdhFmtCounterValueItem*)raw;
+        for (int i = 0; i < (int)count; i++)
         {
-            byte* bufferEnd = raw + length;
-            PdhApi.PdhFmtCounterValueItem* items = (PdhApi.PdhFmtCounterValueItem*)raw;
-            for (int i = 0; i < (int)count; i++)
+            PdhApi.PdhFmtCounterValueItem item = items[i];
+            if (item.Value.CStatus != 0)
             {
-                PdhApi.PdhFmtCounterValueItem item = items[i];
-                if (item.Value.CStatus != 0)
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                double value = item.Value.DoubleValue;
-                if (double.IsNaN(value))
-                {
-                    continue;
-                }
+            double value = item.Value.DoubleValue;
+            if (double.IsNaN(value))
+            {
+                continue;
+            }
 
-                // 野指针防护：Name 应指向缓冲区内部的实例名字符串，
-                // 零指针或越界指针一律丢弃，绝不碰缓冲区以外的内存。
-                if (item.Name == nint.Zero || (byte*)item.Name < raw || (byte*)item.Name >= bufferEnd)
-                {
-                    continue;
-                }
+            // 野指针防护：Name 应指向缓冲区内部的实例名字符串，
+            // 零指针或越界指针一律丢弃，绝不碰缓冲区以外的内存。
+            if (item.Name == nint.Zero || (byte*)item.Name < raw || (byte*)item.Name >= bufferEnd)
+            {
+                continue;
+            }
 
-                // 有界读取实例名：直接在缓冲区上切片，不再为每个实例复制一个字符串。
-                ReadOnlySpan<char> name = ReadBoundedUnicode((byte*)item.Name, bufferEnd);
-                if (name.IsEmpty || !TryParseLuid(name, out ulong luid))
-                {
-                    continue;
-                }
+            // 有界读取实例名：直接在缓冲区上切片，不再为每个实例复制一个字符串。
+            ReadOnlySpan<char> name = ReadBoundedUnicode((byte*)item.Name, bufferEnd);
+            if (name.IsEmpty || !TryParseLuid(name, out ulong luid))
+            {
+                continue;
+            }
 
-                int adapter = IndexOfAdapter(catalog, luid);
-                if (adapter < 0)
-                {
-                    continue;
-                }
+            int adapter = IndexOfAdapter(catalog, luid);
+            if (adapter < 0)
+            {
+                continue;
+            }
 
-                // 全零也算有效数据：GPU 空闲应返回 0%，而不是与"计数器缺失"混为一谈。
-                hasData[adapter] = true;
-                if (value <= 0)
-                {
-                    continue;
-                }
+            // 全零也算有效数据：GPU 空闲应返回 0%，而不是与"计数器缺失"混为一谈。
+            hasData[adapter] = true;
+            if (value <= 0)
+            {
+                continue;
+            }
 
-                int engineType = ParseEngineType(name);
-                bool merged = false;
-                for (int b = 0; b < bucketCount; b++)
+            int engineType = ParseEngineType(name);
+            bool merged = false;
+            for (int b = 0; b < bucketCount; b++)
+            {
+                if (buckets[b].Luid == luid && buckets[b].EngineType == engineType)
                 {
-                    if (buckets[b].Luid == luid && buckets[b].EngineType == engineType)
-                    {
-                        buckets[b].Sum += value;
-                        merged = true;
-                        break;
-                    }
+                    buckets[b].Sum += value;
+                    merged = true;
+                    break;
                 }
+            }
 
-                if (!merged && bucketCount < MaxEngineBuckets)
-                {
-                    buckets[bucketCount++] = new EngineBucket { Luid = luid, EngineType = engineType, Sum = value };
-                }
+            if (!merged && bucketCount < MaxEngineBuckets)
+            {
+                buckets[bucketCount++] = new EngineBucket { Luid = luid, EngineType = engineType, Sum = value };
             }
         }
 

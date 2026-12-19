@@ -170,7 +170,8 @@ internal static unsafe partial class DxgiApi
     /// 这个顺序与 PDH GPU Engine 实例 phys_N 索引一致。
     /// </summary>
     internal static bool TryGetHardwareAdapters(out List<(ulong Luid, string Description)> adapters)
-    {        adapters = [];
+    {
+        adapters = [];
         try
         {
             if (CreateFactory1(out nint factory) != 0 || factory == nint.Zero)
