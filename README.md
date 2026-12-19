@@ -2,10 +2,11 @@
 
 一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 型号名属于静态信息，不随采样快照推送，需要时通过 `IDeviceInfoService` 单独获取。
 
-- 目标框架：`net10.0-windows`，C# 14
-- 依赖：仅 .NET 基础类库与系统 DLL（`kernel32.dll` / `pdh.dll`），**零 NuGet 依赖**
-- 平台：仅 Windows，类型标注 `[SupportedOSPlatform("windows")]`；当前在 x64 上验证
-- 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.1.0.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
+- 目标框架：`net10.0-windows10.0.19041.0`，C# 14
+- 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）+ Windows SDK 自带的 WinRT 投影（蓝牙/Wi‑Fi 无线电）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `winmm.dll` 等
+- 平台：Windows 10 (10240) 及以上（`[SupportedOSPlatform("windows10.0.10240")]`，蓝牙/Wi‑Fi 的 WinRT 无线电 API 要求）；当前在 x64 上验证
+- 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.2.0.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
+- 裁剪 / AOT：已关闭（`IsTrimmable=False`、`IsAotCompatible=False`）——WMI 走反射，无法裁剪或 NativeAOT
 
 ## 提供的指标
 
@@ -29,7 +30,20 @@ GPU 利用率按实例名中的 LUID 归属到 DXGI 硬件适配器，多显卡�
 
 GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`（真实的空闲态），该拍没有引擎实例的卡返回 `null`，整个计数器不可用时 `GpuUsages` 为空列表，调用方按占位符显示即可。实例名解析直接在 PDH 返回缓冲上切片，`(LUID, 引擎类型)` 聚合表走 `stackalloc`，格式化缓冲逐拍复用——这一路不再有逐实例的字符串、字典与缓冲分配。
 
-`MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network`）只是给 UI 组织指标列用的枚举，不属于采样契约。
+`MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network` / `Volume` / `Brightness` / `Bluetooth` / `Wifi`）只是给 UI 组织指标列用的枚举，不属于采样快照字段。
+
+### 扩展指标（独立读取）
+
+以下四项不放进 `SampleSnapshot`，通过 `ISamplingService` 的独立入口读取；`IsMetricAvailable(MetricKind)` 告知当前硬件是否具备采样能力（与是否启用该监控项无关），不可用时对应 Getter 返回 `null`/`false` 上方的约定使 UI 可隐藏该列并置灰开关：
+
+| 指标 | 入口 | 取值 | 不可用条件 | 数据来源 |
+| --- | --- | --- | --- | --- |
+| 音量 | `GetVolume()` | 0~1 | 始终可用（无输出设备时返回 0） | `winmm.dll` `waveOutGetVolume`（WAVE_MAPPER 默认输出设备，左右声道平均） |
+| 亮度 | `GetBrightness()` | 0~1 或 `null` | 无亮度调节设备（台式机外接显示器常见） | WMI `root\WMI` `WmiMonitorBrightness.CurrentBrightness`（`System.Management`） |
+| 蓝牙开关 | `GetBluetoothOn()` | `bool?` | 无蓝牙无线电 | WinRT `Windows.Devices.Radios.Radio`（`Kind == Bluetooth`，`State == On`） |
+| Wi‑Fi 开关 | `GetWifiOn()` | `bool?` | 无无线网卡 | 同一次 `Radio.GetRadiosAsync()`（`Kind == WiFi`，`State == On`） |
+
+蓝牙 / Wi‑Fi 只取开/关状态。能力探测在 `SamplingService` 构造时完成，不依赖 `EnabledMetrics`；启用后每拍读取，蓝牙与 Wi‑Fi 共用一次 `Radio.GetRadiosAsync()`。
 
 ## 硬件型号名称
 
@@ -145,6 +159,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
 | `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
+| `Native/AudioApi.cs` | `winmm.dll` 主音量读取（`waveOutGetVolume`） |
 | `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 程序集版本与平台声明 |

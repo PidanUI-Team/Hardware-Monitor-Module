@@ -1,17 +1,20 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading;
 using MonitorModule.Models;
 using MonitorModule.Native;
+using Windows.Devices.Radios;
 
 namespace MonitorModule;
 
 /// <summary>
 /// 系统指标采样服务：后台循环只采集启用的指标，每个指标有独立缓存与读取入口。
 /// </summary>
-[SupportedOSPlatform("windows")]
+[SupportedOSPlatform("windows10.0.10240")]
 public sealed class SamplingService : ISamplingService
 {
     private readonly Lock _gate = new();
@@ -46,6 +49,15 @@ public sealed class SamplingService : ISamplingService
     private bool _isCharging;
     private double _networkDown;
     private double _networkUp;
+    private double _volume;
+    private double? _brightness;
+    private bool? _bluetoothOn;
+    private bool? _wifiOn;
+
+    // 能力探测在构造期完成（与是否启用该监控项无关）：设置面板据此隐藏不可用的列并置灰开关。
+    private readonly bool _brightnessAvailable;
+    private readonly bool _bluetoothAvailable;
+    private readonly bool _wifiAvailable;
 
     private (ulong Idle, ulong Total)? _cpuPrevious;
     private (ulong Rx, ulong Tx, long TickMs)? _networkPrevious;
@@ -70,6 +82,12 @@ public sealed class SamplingService : ISamplingService
         }
 
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+
+        // 能力探测与是否启用该监控项无关：界面要据此隐藏列、置灰开关，初次打开设置时就得是已知状态。
+        _brightnessAvailable = ReadBrightness() is not null;
+        (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
+        _bluetoothAvailable = bluetoothOn.HasValue;
+        _wifiAvailable = wifiOn.HasValue;
 
         // 首帧先取一次快照，界面初始化时无需等待定时器首拍。
         try
@@ -338,6 +356,46 @@ public sealed class SamplingService : ISamplingService
         lock (_valueGate)
         {
             return (_networkDown, _networkUp);
+        }
+    }
+
+    public bool IsMetricAvailable(MetricKind kind) => kind switch
+    {
+        MetricKind.Brightness => _brightnessAvailable,
+        MetricKind.Bluetooth => _bluetoothAvailable,
+        MetricKind.Wifi => _wifiAvailable,
+        _ => true,
+    };
+
+    public double GetVolume()
+    {
+        lock (_valueGate)
+        {
+            return _volume;
+        }
+    }
+
+    public double? GetBrightness()
+    {
+        lock (_valueGate)
+        {
+            return _brightness;
+        }
+    }
+
+    public bool? GetBluetoothOn()
+    {
+        lock (_valueGate)
+        {
+            return _bluetoothOn;
+        }
+    }
+
+    public bool? GetWifiOn()
+    {
+        lock (_valueGate)
+        {
+            return _wifiOn;
         }
     }
 
@@ -696,6 +754,42 @@ public sealed class SamplingService : ISamplingService
             }
         }
 
+        if (enabled.Contains(MetricKind.Volume))
+        {
+            double volume = ReadVolume();
+            lock (_valueGate)
+            {
+                _volume = volume;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Brightness))
+        {
+            double? brightness = ReadBrightness();
+            lock (_valueGate)
+            {
+                _brightness = brightness;
+            }
+        }
+
+        if (enabled.Contains(MetricKind.Bluetooth) || enabled.Contains(MetricKind.Wifi))
+        {
+            // 一次原无线电快照同时服务于蓝牙与 Wi-Fi：两者状态来自同一个 Radio.GetRadiosAsync 结果。
+            (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
+            lock (_valueGate)
+            {
+                if (enabled.Contains(MetricKind.Bluetooth))
+                {
+                    _bluetoothOn = bluetoothOn;
+                }
+
+                if (enabled.Contains(MetricKind.Wifi))
+                {
+                    _wifiOn = wifiOn;
+                }
+            }
+        }
+
         SampleSnapshot snapshot;
         lock (_valueGate)
         {
@@ -851,6 +945,92 @@ public sealed class SamplingService : ISamplingService
         {
             return (0, 0);
         }
+    }
+
+    /// <summary>读取系统主音量（0~1）；无音频输出设备或读取失败时为 0。</summary>
+    private static double ReadVolume()
+    {
+        try
+        {
+            if (AudioApi.WaveOutGetNumDevs() == 0)
+            {
+                return 0;
+            }
+
+            if (AudioApi.WaveOutGetVolume(0, out uint raw) != 0)
+            {
+                return 0;
+            }
+
+            // 低 16 位左声道、高 16 位右声道，各按 0xFFFF 线性映射到 0~1 后取平均。
+            double left = (raw & 0xFFFF) / 65535.0;
+            double right = ((raw >> 16) & 0xFFFF) / 65535.0;
+            return Math.Clamp((left + right) / 2, 0, 1);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>读取当前屏幕亮度（0~1）；WMI 无亮度实例（典型为台式机外接显示器）时为 null。</summary>
+    private static double? ReadBrightness()
+    {
+        try
+        {
+            using ManagementObjectSearcher searcher = new(
+                "root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
+            using ManagementObjectCollection results = searcher.Get();
+            foreach (ManagementBaseObject item in results)
+            {
+                using (item)
+                {
+                    if (item["CurrentBrightness"] is { } raw)
+                    {
+                        double percent = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                        return Math.Clamp(percent / 100.0, 0, 1);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // WMI 提供程序缺失（台式机通常没有 WmiMonitorBrightness）时返回 null，视为不具备亮度调节能力。
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 读取蓝牙/Wi-Fi 无线电开关状态：null 表示该种类硬件不存在（不可用）。
+    /// Radio 是 WinRT API；放到线程池执行避免在 UI 线程的同步上下文下同步等待造成死锁。
+    /// </summary>
+    private static (bool? BluetoothOn, bool? WifiOn) ReadRadios()
+    {
+        bool? bluetooth = null;
+        bool? wifi = null;
+        try
+        {
+            IReadOnlyList<Radio> radios = Task.Run(async () => await Radio.GetRadiosAsync())
+                .GetAwaiter().GetResult();
+            foreach (Radio radio in radios)
+            {
+                if (radio.Kind == RadioKind.Bluetooth)
+                {
+                    bluetooth = radio.State == RadioState.On;
+                }
+                else if (radio.Kind == RadioKind.WiFi)
+                {
+                    wifi = radio.State == RadioState.On;
+                }
+            }
+        }
+        catch
+        {
+            // 无线电服务未启动 / 进程架构与系统不匹配时按无硬件处理，界面隐藏对应列。
+        }
+
+        return (bluetooth, wifi);
     }
 
     // ==== 网卡列表 ====

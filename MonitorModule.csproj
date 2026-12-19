@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <!-- 亮度采样走 WMI（System.Management 依赖反射）、蓝牙/Wi-Fi 走 WinRT 投影，需指定 Windows SDK 版本。 -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <LangVersion>14.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -9,19 +10,24 @@
     <RootNamespace>MonitorModule</RootNamespace>
     <AssemblyName>MonitorModule</AssemblyName>
 	<AssemblyTitle>Hardware Monitor Module</AssemblyTitle>
-	<AssemblyVersion>1.1.0.2</AssemblyVersion>
+	<AssemblyVersion>1.2.0.0</AssemblyVersion>
 	<Company>PidanUI Team</Company>
 	<Copyright>2026 PidanUI Team</Copyright>
   </PropertyGroup>
 
+  <!-- WMI 走反射并依赖 Windows 专有实现，无法裁剪/AOT；显式关闭这两项以免误以为支持。 -->
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
-    <IsTrimmable>True</IsTrimmable>
-    <IsAotCompatible>True</IsAotCompatible>
+    <IsTrimmable>False</IsTrimmable>
+    <IsAotCompatible>False</IsAotCompatible>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
-    <IsTrimmable>True</IsTrimmable>
-    <IsAotCompatible>True</IsAotCompatible>
+    <IsTrimmable>False</IsTrimmable>
+    <IsAotCompatible>False</IsAotCompatible>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Management" Version="9.0.8" />
+  </ItemGroup>
 
 </Project>

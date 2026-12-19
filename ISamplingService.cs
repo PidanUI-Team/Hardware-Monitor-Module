@@ -61,6 +61,24 @@ public interface ISamplingService : IDisposable
     /// <summary>读取最近一次网速（字节/秒）。</summary>
     (double DownloadBytesPerSecond, double UploadBytesPerSecond) GetNetworkRate();
 
+    /// <summary>
+    /// 硬件是否支持该监控项：亮度无可用显示控制、蓝牙/Wi-Fi 无对应无线电时为 false，
+    /// 界面据此隐藏该列并把设置开关置灰；其余指标恒为 true（电池由界面按 GetBattery 判定）。
+    /// </summary>
+    bool IsMetricAvailable(MetricKind kind);
+
+    /// <summary>读取最近一次主音量（0~1）；无音频输出设备时仍返回 0。</summary>
+    double GetVolume();
+
+    /// <summary>读取最近一次屏幕亮度（0~1）；无亮度控制（典型为台式机外接显示器）时为 null。</summary>
+    double? GetBrightness();
+
+    /// <summary>读取最近一次蓝牙无线电开关状态；无蓝牙硬件时为 null。</summary>
+    bool? GetBluetoothOn();
+
+    /// <summary>读取最近一次 Wi‑Fi 无线电开关状态；无无线网卡时为 null。</summary>
+    bool? GetWifiOn();
+
     /// <summary>是否已冻结。冻结期间不采集、不推送事件，缓存读数保持为最后一帧。</summary>
     bool IsFrozen { get; }
 
