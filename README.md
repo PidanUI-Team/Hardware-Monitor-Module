@@ -170,7 +170,15 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | 文件 | 职责 |
 | --- | --- |
 | `ISamplingService.cs` | 对外契约：事件、周期、拉取接口、能力检测、生命周期 |
-| `SamplingService.cs` | 采样实现：后台定时器、唯一采集核心、各指标读取 |
+| `SamplingService.cs` | 采样骨架：共享状态与锁、后台定时器、冻结/恢复、唯一采集入口 `CollectCore` |
+| `SamplingService.SystemMetrics.cs` | CPU / 内存 / 磁盘 |
+| `SamplingService.Gpu.cs` | GPU 逐卡利用率与有效卡集合 |
+| `SamplingService.Battery.cs` | 电池百分比、充电状态与无电池判定 |
+| `SamplingService.Network.cs` | 网卡枚举、IPv4 字节差分与速率换算 |
+| `SamplingService.Volume.cs` | 主音量标量与静音态 |
+| `SamplingService.Brightness.cs` | WMI 亮度读取与三态判定 |
+| `SamplingService.Radio.cs` | 蓝牙 / Wi‑Fi 开关状态 |
+| `SamplingService.Availability.cs` | 能力三态、缺失异常、30 秒重探 |
 | `MonitoringNotSupportedException.cs` | 能力缺失异常（带受影响指标），由宿主捕获后禁用对应列 |
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |

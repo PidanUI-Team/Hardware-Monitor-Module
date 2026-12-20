@@ -114,7 +114,15 @@ IUnknown 3 + IInspectable 3 + 自身方法；基接口（`IAsyncInfo`、`IIterab
 | 文件 | 职责 |
 | --- | --- |
 | `ISamplingService.cs` | 对外契约：事件、周期、拉取、能力检测、生命周期 |
-| `SamplingService.cs` | 采样实现：后台定时器、唯一采集核心、各指标读取与能力探测 |
+| `SamplingService.cs` | 采样骨架：共享状态与锁、后台定时器、冻结/恢复、唯一采集入口 `CollectCore` |
+| `SamplingService.SystemMetrics.cs` | CPU / 内存 / 磁盘 |
+| `SamplingService.Gpu.cs` | GPU 逐卡利用率与有效卡集合 |
+| `SamplingService.Battery.cs` | 电池比例、充电状态与无电池判定 |
+| `SamplingService.Network.cs` | 网卡枚举、IPv4 差分与速率换算 |
+| `SamplingService.Volume.cs` | 主音量与静音态 |
+| `SamplingService.Brightness.cs` | WMI 亮度读取、能力探测 |
+| `SamplingService.Radio.cs` | 蓝牙 / Wi‑Fi 开关状态 |
+| `SamplingService.Availability.cs` | 能力三态、缺失异常、30 秒重探 |
 | `MonitoringNotSupportedException.cs` | 能力缺失异常（带受影响指标） |
 | `Models/SampleSnapshot.cs` | 快照与事件参数 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 组织列） |
@@ -124,6 +132,16 @@ IUnknown 3 + IInspectable 3 + 自身方法；基接口（`IAsyncInfo`、`IIterab
 | `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 仅声明支持平台；版本由 csproj 生成 |
+
+### 拆分约定
+
+每个监控项一个文件（`SamplingService.<指标>.cs`），成员分散在 partial 类里。新增或修改指标时三处要对齐：
+
+1. Getter（`GetXxx`）——供宿主按列拉取；
+2. `ReadXxx` / `ProbeXxx`——读取与能力判定，缓存字段放在本文件；
+3. `CollectXxx(HashSet<MetricKind> enabled)`——在 `CollectCoreUnderGate` 里按顺序调用，内部自己判断启用与可用性。
+
+共享状态（`_valueGate`、`_gate`、`_publishGate`、`_collectGate`、`_enabledMetrics`、`_last`、冻结标志）只留在主文件；指标文件不要再新增锁，读数一律写进自己的缓存字段。
 
 ## 8. 验证
 
