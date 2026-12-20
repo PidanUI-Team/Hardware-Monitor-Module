@@ -7,14 +7,13 @@ using System.Runtime.Versioning;
 using System.Threading;
 using MonitorModule.Models;
 using MonitorModule.Native;
-using Windows.Devices.Radios;
 
 namespace MonitorModule;
 
 /// <summary>
 /// 系统指标采样服务：后台循环只采集启用的指标，每个指标有独立缓存与读取入口。
 /// </summary>
-[SupportedOSPlatform("windows10.0.10240")]
+[SupportedOSPlatform("windows")]
 public sealed class SamplingService : ISamplingService
 {
     private readonly Lock _gate = new();
@@ -63,6 +62,11 @@ public sealed class SamplingService : ISamplingService
     private MetricAvailability _brightnessAvailability = MetricAvailability.Unknown;
     private MetricAvailability _bluetoothAvailability = MetricAvailability.Unknown;
     private MetricAvailability _wifiAvailability = MetricAvailability.Unknown;
+
+    // 系统级能力缺失（没有 Radios 契约 / 缺 combase 入口）：一旦确认就不再重试，
+    // 否则每拍都会抛一次注定失败的异常，白白占用采样线程。
+    private bool _bluetoothUnsupported;
+    private bool _wifiUnsupported;
 
     /// <summary>能力探测节流间隔：热插拔后最迟这么久自动出现/隐藏对应列。</summary>
     private static readonly TimeSpan AvailabilityProbeInterval = TimeSpan.FromSeconds(30);
@@ -401,6 +405,57 @@ public sealed class SamplingService : ISamplingService
                 MetricKind.Wifi => _wifiAvailability != MetricAvailability.Unavailable,
                 _ => true,
             };
+        }
+    }
+
+    /// <summary>
+    /// 主动检测某项监控能力：当前系统不具备时抛 <see cref="MonitoringNotSupportedException"/>，
+    /// 由宿主决定如何降级（例如禁用对应监控列）。
+    /// 注意"读不到"不算能力缺失——硬件不存在、服务暂时卡死只返回 null/“—”，不会抛。
+    /// </summary>
+    public void EnsureFeatureSupported(MetricKind kind)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        switch (kind)
+        {
+            case MetricKind.Bluetooth:
+            case MetricKind.Wifi:
+                if (_bluetoothUnsupported || _wifiUnsupported)
+                {
+                    throw new MonitoringNotSupportedException([kind], "当前系统不支持无线电状态查询（此前已确认）。");
+                }
+
+                // 平台级缺失会在激活阶段抛异常，原样上抛；单纯读取失败返回 null，不抛。
+                try
+                {
+                    _ = RadioInterop.ReadStates(RadioReadTimeout);
+                }
+                catch (MonitoringNotSupportedException ex)
+                {
+                    // 顺手记进永久不可用，避免调用方下一次探测又白跑一趟。
+                    MarkUnsupported(ex.Metrics);
+                    throw;
+                }
+
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    /// <summary>查询某项监控能力是否受当前系统支持；不抛异常，供界面直接绑定。</summary>
+    public bool IsFeatureSupported(MetricKind kind)
+    {
+        try
+        {
+            EnsureFeatureSupported(kind);
+            return true;
+        }
+        catch (MonitoringNotSupportedException)
+        {
+            return false;
         }
     }
 
@@ -1101,48 +1156,26 @@ public sealed class SamplingService : ISamplingService
 
     /// <summary>
     /// 读取蓝牙/Wi-Fi 无线电开关状态：null 表示该种类硬件不存在（不可用）。
-    /// Radio 是 WinRT API，放到线程池执行避免在同步上下文下死锁；同时给 1 秒超时——
-    /// 无线电服务卡死时本拍直接放弃，不会把整条采样循环永久拖住。
+    /// 走手写的 WinRT 激活（RadioInterop：激活工厂 + vtable 调用），带 1 秒超时——
+    /// 无线电服务卡死时本拍直接放弃，不会把整条采样循环永久拖住；
+    /// 超时路径在内部就释放了已拿到的对象，不会每拍泄漏一份 COM 引用。
     /// </summary>
-    private static (bool? BluetoothOn, bool? WifiOn) ReadRadios()
+    private (bool? BluetoothOn, bool? WifiOn) ReadRadios()
     {
-        Task<IReadOnlyList<Radio>> task = Task.Run(async () => await Radio.GetRadiosAsync());
+        if (_bluetoothUnsupported && _wifiUnsupported)
+        {
+            return (null, null);
+        }
+
         try
         {
-            if (!task.Wait(RadioReadTimeout))
-            {
-                // 超时：让后台任务结束后自行释放拿到的 RCW，避免每拍泄漏一份无线电对象。
-                _ = task.ContinueWith(
-                    static finished => DisposeRadios(finished.IsCompletedSuccessfully ? finished.Result : null),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                return (null, null);
-            }
-
-            IReadOnlyList<Radio> radios = task.Result;
-            bool? bluetooth = null;
-            bool? wifi = null;
-            try
-            {
-                foreach (Radio radio in radios)
-                {
-                    if (radio.Kind == RadioKind.Bluetooth)
-                    {
-                        bluetooth = radio.State == RadioState.On;
-                    }
-                    else if (radio.Kind == RadioKind.WiFi)
-                    {
-                        wifi = radio.State == RadioState.On;
-                    }
-                }
-
-                return (bluetooth, wifi);
-            }
-            finally
-            {
-                DisposeRadios(radios);
-            }
+            return RadioInterop.ReadStates(RadioReadTimeout);
+        }
+        catch (MonitoringNotSupportedException ex)
+        {
+            // 能力缺失不是"这一拍读失败"：标记为永久不可用并抛给界面，对应列会被禁用。
+            MarkUnsupported(ex.Metrics);
+            return (null, null);
         }
         catch
         {
@@ -1151,29 +1184,39 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    /// <summary>释放一轮无线电枚举结果：Radio 实现 IClosable，不释放会一直堆积 RCW 直到 GC。</summary>
-    private static void DisposeRadios(IReadOnlyList<Radio>? radios)
+    /// <summary>
+    /// 记录"本机不具备该能力"：置为不可用并通知订阅方（界面据此禁用/移除监控列）。
+    /// 只影响被点名的指标，其它指标的可用性不动。
+    /// </summary>
+    private void MarkUnsupported(IReadOnlyList<MetricKind> metrics)
     {
-        if (radios is null)
+        bool changed = false;
+        lock (_valueGate)
         {
-            return;
-        }
-
-        foreach (Radio radio in radios)
-        {
-            try
+            foreach (MetricKind metric in metrics)
             {
-                // 这版 WinRT 投影没有把 Radio 的 IClosable 暴露成 IDisposable/Close，
-                // 只能直接释放它底层的对象引用；不释放会一直堆积 RCW 直到 GC。
-                if (radio is WinRT.IWinRTObject winrt)
+                switch (metric)
                 {
-                    winrt.NativeObject.Dispose();
+                    case MetricKind.Bluetooth:
+                        _bluetoothUnsupported = true;
+                        changed |= SetAvailability(ref _bluetoothAvailability, MetricAvailability.Unavailable);
+                        break;
+
+                    case MetricKind.Wifi:
+                        _wifiUnsupported = true;
+                        changed |= SetAvailability(ref _wifiAvailability, MetricAvailability.Unavailable);
+                        break;
+
+                    default:
+                        break;
                 }
             }
-            catch
-            {
-                // 单个对象释放失败不影响本轮读取结果。
-            }
+        }
+
+        if (changed)
+        {
+            // 可能在后台线程触发，订阅方需自行切回界面线程。
+            AvailabilityChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 

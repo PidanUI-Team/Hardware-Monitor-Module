@@ -2,9 +2,9 @@
 
 一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 型号名属于静态信息，不随采样快照推送，需要时通过 `IDeviceInfoService` 单独获取。
 
-- 目标框架：`net10.0-windows10.0.19041.0`，C# 14
-- 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）+ Windows SDK 自带的 WinRT 投影（蓝牙/Wi‑Fi 无线电）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `ole32.dll`（CoreAudio 激活）等，CoreAudio 接口本身走裸指针 vtable 调用
-- 平台：Windows 10 (10240) 及以上（`[SupportedOSPlatform("windows10.0.10240")]`，蓝牙/Wi‑Fi 的 WinRT 无线电 API 要求）；当前在 x64 上验证
+- 目标框架：`net10.0-windows`（不带 Windows SDK 版本号），C# 14
+- 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `ole32.dll`（CoreAudio 激活）/ `combase.dll`（WinRT 激活）等，CoreAudio 与蓝牙/Wi‑Fi 的 WinRT 接口都走裸指针 vtable 调用，不引 CsWinRT 投影（`Microsoft.Windows.SDK.NET.dll`，约 23.7 MB）
+- 平台：由 .NET 10 运行时决定（Windows 10 及以上）；蓝牙/Wi‑Fi 所需的能力在运行时探测——系统没有 `Windows.Devices.Radios` 契约或缺少 WinRT 激活入口时抛 `MonitoringNotSupportedException`，由调用方禁用对应列；当前在 x64 上验证
 - 版本：`MonitorModule.csproj` 的 `AssemblyVersion`（当前 `1.2.0.0`），由 SDK 生成程序集属性；`AssemblyInfo.cs` 只声明支持平台
 - 裁剪 / AOT：已关闭（`IsTrimmable=False`、`IsAotCompatible=False`）——WMI 走反射，无法裁剪或 NativeAOT
 
@@ -40,12 +40,14 @@ GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`�
 | --- | --- | --- | --- | --- |
 | 音量 | `GetVolume()` / `GetMuted()` | 0~1 或 `null` / `bool?` | 无默认输出端点（无音频设备的虚拟机/服务器） | CoreAudio `IAudioEndpointVolume.GetMasterVolumeLevelScalar` + `GetMute`（`EDataFlow.Render` + `ERole.Console` 默认端点，缓存 5 秒；读不到返回 `null` 而不是 0；静音时刻度仍是静音前值，需配合 `GetMuted()`；**不用** `waveOutGetVolume`——Win10/11 上它常恒返回满刻度或“不支持”） |
 | 亮度 | `GetBrightness()` | 0~1 或 `null` | 无亮度调节设备（台式机外接显示器常见） | WMI `root\WMI` `WmiMonitorBrightness.CurrentBrightness`（`System.Management`，searcher 复用，异常时丢弃重建） |
-| 蓝牙开关 | `GetBluetoothOn()` | `bool?` | 无蓝牙无线电 | WinRT `Windows.Devices.Radios.Radio`（`Kind == Bluetooth`，`State == On`） |
-| Wi‑Fi 开关 | `GetWifiOn()` | `bool?` | 无无线网卡 | 同一次 `Radio.GetRadiosAsync()`（`Kind == WiFi`，`State == On`） |
+| 蓝牙开关 | `GetBluetoothOn()` | `bool?` | 无蓝牙无线电 / 系统无 Radios 契约 | `Native/RadioInterop`：`RoGetActivationFactory("Windows.Devices.Radios.Radio", IRadioStatics)` → `GetRadiosAsync` → vtable 取 `Kind`/`State`（`Kind == Bluetooth`，`State == On`） |
+| Wi‑Fi 开关 | `GetWifiOn()` | `bool?` | 无无线网卡 / 系统无 Radios 契约 | 同上，一次枚举同时服务两个指标（`Kind == WiFi`，`State == On`） |
 
 蓝牙 / Wi‑Fi 只取开/关状态。能力探测不依赖 `EnabledMetrics`，但**不在构造期执行**（WMI 与 WinRT 探测会拖慢启动）：构造期只采一次电池，之后由后台采样线程每 30 秒重探一次，结果变化时抛 `AvailabilityChanged`，UI 据此增删列、刷新置灰。可用性是三态 `MetricAvailability { Unknown, Available, Unavailable }`，`Unknown` 按可用返回——探测失败时宁可让用户手动打开看到“—”，也不把功能永久藏起来。
 
-采集按「已启用 且 `IsMetricAvailable`」门控：不可用或被隐藏的指标不会每秒白跑。无线电读取带 1 秒超时（超时那一拍直接放弃，不让卡死的无线电服务拖住整条采样循环），读到与超时后拿到的 `Radio` 都会释放底层对象引用，避免 RCW 堆积。
+**能力缺失与读失败分开表达**：系统层面没有这项能力（没有 Radios 契约、缺 `combase.dll` 激活入口、WinRT 初始化失败）时抛 `MonitoringNotSupportedException`（`Metrics` 带受影响的指标），`SamplingService` 收到后置为永久不可用并触发 `AvailabilityChanged`，界面禁用对应监控列；宿主也可以主动调 `EnsureFeatureSupported(MetricKind)` 检测、`IsFeatureSupported(MetricKind)` 查询。硬件不存在或这一拍卡死只按 `null` 处理，不抛异常——这类情况下一拍还能恢复。
+
+采集按「已启用 且 `IsMetricAvailable`」门控：不可用或被隐藏的指标不会每秒白跑。无线电读取带 1 秒超时（超时那一拍直接放弃，不让卡死的无线电服务拖住整条采样循环），读到与超时后拿到的 `IRadio` / `IVectorView` / `IAsyncOperation` 都会 `Release` 掉，避免 COM 引用堆积。
 
 ## 硬件型号名称
 
