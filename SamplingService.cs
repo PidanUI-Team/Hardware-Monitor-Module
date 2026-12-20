@@ -49,7 +49,10 @@ public sealed class SamplingService : ISamplingService
     private bool _isCharging;
     private double _networkDown;
     private double _networkUp;
-    private double _volume;
+    // 三态：读不到（无端点 / 调用失败）为 null，界面显示"—"，不再用 0 冒充；
+    // 静音时音量的标量仍是静音前的刻度，必须靠 _muted 一起判断怎么显示。
+    private double? _volume;
+    private bool? _muted;
     private double? _brightness;
     private bool? _bluetoothOn;
     private bool? _wifiOn;
@@ -401,11 +404,21 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    public double GetVolume()
+    /// <summary>读取最近一次主音量（0~1）；无音频输出设备或读取失败时为 null。</summary>
+    public double? GetVolume()
     {
         lock (_valueGate)
         {
             return _volume;
+        }
+    }
+
+    /// <summary>读取最近一次静音态；尚未采到或读取失败时为 null。</summary>
+    public bool? GetMuted()
+    {
+        lock (_valueGate)
+        {
+            return _muted;
         }
     }
 
@@ -794,10 +807,12 @@ public sealed class SamplingService : ISamplingService
 
         if (enabled.Contains(MetricKind.Volume) && IsMetricAvailable(MetricKind.Volume))
         {
-            double volume = ReadVolume();
+            // 读不到就给 null（界面显示"—"），不再把失败伪装成 0%。
+            (double? volume, bool? muted) = ReadVolumeAndMute();
             lock (_valueGate)
             {
                 _volume = volume;
+                _muted = muted;
             }
         }
 
@@ -1044,9 +1059,14 @@ public sealed class SamplingService : ISamplingService
         return true;
     }
 
-    /// <summary>读取系统主音量（0~1）；无音频输出设备或读取失败时为 0。</summary>
-    private static double ReadVolume()
-        => AudioEndpointApi.TryGetMasterVolume(out double volume) ? volume : 0;
+    /// <summary>
+    /// 读取系统主音量（0~1）与静音态；无音频输出设备或读取失败时两者都为 null。
+    /// 静音读失败但音量读成功时，静音按 null 返回，界面按"未知静音"只显示刻度。
+    /// </summary>
+    private static (double? Volume, bool? Muted) ReadVolumeAndMute()
+        => AudioEndpointApi.TryGetVolumeAndMute(out double volume, out bool muted)
+            ? (volume, muted)
+            : (null, null);
 
     /// <summary>读取当前屏幕亮度（0~1）；WMI 无亮度实例（典型为台式机外接显示器）时为 null。</summary>
     private double? ReadBrightness()

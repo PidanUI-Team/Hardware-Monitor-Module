@@ -23,8 +23,11 @@ internal static unsafe partial class AudioEndpointApi
     private const int SlotActivate = 3;                       // IMMDevice（IUnknown 之后第 1 个方法）
     private const int SlotGetDefaultAudioEndpoint = 4;        // IMMDeviceEnumerator（EnumAudioEndpoints 占 3）
     // IAudioEndpointVolume：3 Register、4 Unregister、5 GetChannelCount、6 SetMasterVolumeLevel、
-    // 7 SetMasterVolumeLevelScalar、8 GetMasterVolumeLevel、9 GetMasterVolumeLevelScalar。
+    // 7 SetMasterVolumeLevelScalar、8 GetMasterVolumeLevel、9 GetMasterVolumeLevelScalar、
+    // 10 SetChannelVolumeLevel、11 SetChannelVolumeLevelScalar、12 GetChannelVolumeLevel、
+    // 13 GetChannelVolumeLevelScalar、14 SetMute、15 GetMute。
     private const int SlotGetMasterVolumeLevelScalar = 9;
+    private const int SlotGetMute = 15;
 
 
     /// <summary>端点缓存有效期：切换默认输出设备（插拔耳机）后最多滞后这么久才换到新端点。</summary>
@@ -59,10 +62,14 @@ internal static unsafe partial class AudioEndpointApi
     /// <summary>是否存在可用的默认扬声器端点；无音频设备的机器返回 false。</summary>
     internal static bool HasRenderEndpoint => TryGetEndpointVolume(out _);
 
-    /// <summary>读取主音量（0~1）；无输出设备或读取失败时返回 false。</summary>
-    internal static bool TryGetMasterVolume(out double volume)
+    /// <summary>
+    /// 读取主音量（0~1）与静音态；无输出设备或读取失败时返回 false。
+    /// 静音时音量的标量值仍是"静音前"的刻度（如 0.45），调用方必须结合 muted 决定怎么显示。
+    /// </summary>
+    internal static bool TryGetVolumeAndMute(out double volume, out bool muted)
     {
         volume = 0;
+        muted = false;
         if (!TryGetEndpointVolume(out nint endpoint) || endpoint == nint.Zero)
         {
             return false;
@@ -74,14 +81,15 @@ internal static unsafe partial class AudioEndpointApi
             return false;
         }
 
-        var fn = (delegate* unmanaged[Stdcall]<nint, float*, int>)(*(nint**)(vtbl + SlotGetMasterVolumeLevelScalar * sizeof(nint)));
-        if (fn == null)
+        var getLevel = (delegate* unmanaged[Stdcall]<nint, float*, int>)(*(nint**)(vtbl + SlotGetMasterVolumeLevelScalar * sizeof(nint)));
+        var getMute = (delegate* unmanaged[Stdcall]<nint, int*, int>)(*(nint**)(vtbl + SlotGetMute * sizeof(nint)));
+        if (getLevel == null || getMute == null)
         {
             return false;
         }
 
         float level = 0;
-        if (fn(endpoint, &level) != 0)
+        if (getLevel(endpoint, &level) != 0)
         {
             return false;
         }
@@ -93,6 +101,11 @@ internal static unsafe partial class AudioEndpointApi
         }
 
         volume = Math.Clamp(level, 0f, 1f);
+
+        // GetMute 的 BOOL 是 4 字节 int（Win32 BOOL），非 0 即静音。
+        // 静音读取失败不影响音量本身：按"未静音"返回，避免误显示成静音而挡住真实刻度。
+        int mute = 0;
+        muted = getMute(endpoint, &mute) == 0 && mute != 0;
         return true;
     }
 

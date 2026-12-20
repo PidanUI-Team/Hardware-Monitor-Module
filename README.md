@@ -38,7 +38,7 @@ GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`�
 
 | 指标 | 入口 | 取值 | 不可用条件 | 数据来源 |
 | --- | --- | --- | --- | --- |
-| 音量 | `GetVolume()` | 0~1 | 无默认输出端点（无音频设备的虚拟机/服务器） | CoreAudio `IAudioEndpointVolume.GetMasterVolumeLevelScalar`（`EDataFlow.Render` + `ERole.Console` 默认端点，缓存 5 秒；**不用** `waveOutGetVolume`——Win10/11 上它常恒返回满刻度或“不支持”） |
+| 音量 | `GetVolume()` / `GetMuted()` | 0~1 或 `null` / `bool?` | 无默认输出端点（无音频设备的虚拟机/服务器） | CoreAudio `IAudioEndpointVolume.GetMasterVolumeLevelScalar` + `GetMute`（`EDataFlow.Render` + `ERole.Console` 默认端点，缓存 5 秒；读不到返回 `null` 而不是 0；静音时刻度仍是静音前值，需配合 `GetMuted()`；**不用** `waveOutGetVolume`——Win10/11 上它常恒返回满刻度或“不支持”） |
 | 亮度 | `GetBrightness()` | 0~1 或 `null` | 无亮度调节设备（台式机外接显示器常见） | WMI `root\WMI` `WmiMonitorBrightness.CurrentBrightness`（`System.Management`，searcher 复用，异常时丢弃重建） |
 | 蓝牙开关 | `GetBluetoothOn()` | `bool?` | 无蓝牙无线电 | WinRT `Windows.Devices.Radios.Radio`（`Kind == Bluetooth`，`State == On`） |
 | Wi‑Fi 开关 | `GetWifiOn()` | `bool?` | 无无线网卡 | 同一次 `Radio.GetRadiosAsync()`（`Kind == WiFi`，`State == On`） |
@@ -163,7 +163,7 @@ services.AddSingleton<ISamplingService, SamplingService>();
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
 | `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
-| `Native/AudioEndpointApi.cs` | CoreAudio `IAudioEndpointVolume` 主音量读取（vtable 裸指针调用，端点缓存 5 秒） |
+| `Native/AudioEndpointApi.cs` | CoreAudio `IAudioEndpointVolume` 主音量与静音读取（vtable 裸指针调用，端点缓存 5 秒） |
 | `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
 | `AssemblyInfo.cs` | 程序集版本与平台声明 |

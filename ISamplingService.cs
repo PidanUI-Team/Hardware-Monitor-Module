@@ -74,8 +74,14 @@ public interface ISamplingService : IDisposable
     /// </summary>
     bool IsMetricAvailable(MetricKind kind);
 
-    /// <summary>读取最近一次主音量（0~1）；无音频输出设备时仍返回 0。</summary>
-    double GetVolume();
+    /// <summary>
+    /// 读取最近一次主音量（0~1）；无音频输出设备或读取失败时为 null，界面据此显示"—"。
+    /// 静音时返回的仍是静音前的刻度，需结合 <see cref="GetMuted"/> 判断。
+    /// </summary>
+    double? GetVolume();
+
+    /// <summary>读取最近一次静音态；尚未采到或读取失败时为 null。</summary>
+    bool? GetMuted();
 
     /// <summary>读取最近一次屏幕亮度（0~1）；无亮度控制（典型为台式机外接显示器）时为 null。</summary>
     double? GetBrightness();
