@@ -48,9 +48,15 @@ GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`�
 
 蓝牙 / Wi‑Fi 只取开/关状态。能力探测不依赖 `EnabledMetrics`，但**不在构造期执行**（WMI 与 WinRT 探测会拖慢启动）：构造期只采一次电池，之后由后台采样线程每 30 秒重探一次，结果变化时抛 `AvailabilityChanged`，UI 据此增删列、刷新置灰。可用性是三态 `MetricAvailability { Unknown, Available, Unavailable }`，`Unknown` 按可用返回——探测失败时宁可让用户手动打开看到“—”，也不把功能永久藏起来。
 
-**能力缺失与读失败分开表达**：系统层面没有这项能力（没有 Radios 契约、缺 `combase.dll` 激活入口、WinRT 初始化失败）时抛 `MonitoringNotSupportedException`（`Metrics` 带受影响的指标），`SamplingService` 收到后置为永久不可用并触发 `AvailabilityChanged`，界面禁用对应监控列；宿主也可以主动调 `EnsureFeatureSupported(MetricKind)` 检测、`IsFeatureSupported(MetricKind)` 查询。硬件不存在或这一拍卡死只按 `null` 处理，不抛异常——这类情况下一拍还能恢复。
+**能力缺失与读失败分开表达**：系统层面没有这项能力时抛 `MonitoringNotSupportedException`（`Metrics` 带受影响的指标），`SamplingService` 收到后置为不可用并触发 `AvailabilityChanged`，界面禁用对应监控列；宿主也可以主动调 `EnsureFeatureSupported(MetricKind)` 检测、`IsFeatureSupported(MetricKind)` 查询。判据：
 
-采集按「已启用 且 `IsMetricAvailable`」门控：不可用或被隐藏的指标不会每秒白跑。无线电读取带 1 秒超时（超时那一拍直接放弃，不让卡死的无线电服务拖住整条采样循环），读到与超时后拿到的 `IRadio` / `IVectorView` / `IAsyncOperation` 都会 `Release` 掉，避免 COM 引用堆积。
+- **电池**：`GetSystemPowerStatus` 的 `BatteryFlag == 128`（`NoSystemBattery`，台式机）。`BatteryLifePercent == 255` 只是“百分比暂时未知”，不算缺失。
+- **亮度**：`root\WMI` 的 `WmiMonitorBrightness` 类/命名空间不存在（`ManagementStatus.InvalidClass` / `InvalidNamespace`），或类存在但没有任何实例（台式机、仅外接显示器）。
+- **蓝牙 / Wi‑Fi**：系统没有 `Windows.Devices.Radios` 契约，或缺 `combase.dll` 激活入口 / WinRT 初始化失败。
+
+硬件不存在或这一拍卡死只按 `null` 处理，不抛异常——这类情况下一拍还能恢复。电池与“亮度有类但无实例”**不设永久标记**（可拆卸电池插回、显示器拓扑变化后 30 秒内自动恢复）；只有 WMI 类/命名空间缺失与无线电契约缺失才永久不再重探。
+
+采集按「已启用 且 `IsMetricAvailable`」门控：不可用或被隐藏的指标不会每秒白跑。电池是例外——每拍都读一次（`GetSystemPowerStatus` 是微秒级调用），这样可拆卸电池插回时不必等 30 秒重探。无线电读取带 1 秒超时（超时那一拍直接放弃，不让卡死的无线电服务拖住整条采样循环），读到与超时后拿到的 `IRadio` / `IVectorView` / `IAsyncOperation` 都会 `Release` 掉，避免 COM 引用堆积。
 
 ## 硬件型号名称
 

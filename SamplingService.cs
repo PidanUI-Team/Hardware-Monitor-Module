@@ -58,13 +58,17 @@ public sealed class SamplingService : ISamplingService
 
     // 能力探测不在构造期做：构造发生在 App 启动的 UI 线程上，WMI/WinRT 探测会拖慢启动。
     // 改由后台采样线程按固定间隔重做，Unknown 按"可用"处理，探测失败也不会把功能永久藏起来。
+    private MetricAvailability _batteryAvailability = MetricAvailability.Unknown;
     private MetricAvailability _volumeAvailability = MetricAvailability.Unknown;
     private MetricAvailability _brightnessAvailability = MetricAvailability.Unknown;
     private MetricAvailability _bluetoothAvailability = MetricAvailability.Unknown;
     private MetricAvailability _wifiAvailability = MetricAvailability.Unknown;
 
-    // 系统级能力缺失（没有 Radios 契约 / 缺 combase 入口）：一旦确认就不再重试，
-    // 否则每拍都会抛一次注定失败的异常，白白占用采样线程。
+    // 系统级能力缺失：一旦确认就不再重试，否则每拍都会抛一次注定失败的异常，白白占用采样线程。
+    // 无线电缺失见 Radios 契约；WMI 亮度类/命名空间缺失属平台级缺失。
+    // 亮度"类存在但当前没有实例"（仅外接显示器、内置屏被禁用）只算不可用、不置永久标记，
+    // 显示器拓扑变化后还能恢复；电池同理每拍重读，可拆卸电池插回后立即恢复。
+    private bool _brightnessUnsupported;
     private bool _bluetoothUnsupported;
     private bool _wifiUnsupported;
 
@@ -77,6 +81,9 @@ public sealed class SamplingService : ISamplingService
     private long _lastAvailabilityProbeTicks;
     // 亮度 WMI 查询对象复用，避免每拍新建 searcher 与其元数据解析。
     private ManagementObjectSearcher? _brightnessSearcher;
+    // searcher 不是线程安全的：采集线程、30 秒重探、宿主的 EnsureFeatureSupported 都可能走到这里。
+    private readonly object _brightnessGate = new();
+
 
     /// <summary>硬件能力探测结果；Unknown 表示尚未探测成功，界面上按可用处理。</summary>
     private enum MetricAvailability
@@ -399,6 +406,7 @@ public sealed class SamplingService : ISamplingService
             return kind switch
             {
                 // Unknown 视作可用：探测失败时宁可让用户手动打开看到“—”，也不把功能永久藏起来。
+                MetricKind.Battery => _batteryAvailability != MetricAvailability.Unavailable,
                 MetricKind.Volume => _volumeAvailability != MetricAvailability.Unavailable,
                 MetricKind.Brightness => _brightnessAvailability != MetricAvailability.Unavailable,
                 MetricKind.Bluetooth => _bluetoothAvailability != MetricAvailability.Unavailable,
@@ -419,6 +427,14 @@ public sealed class SamplingService : ISamplingService
 
         switch (kind)
         {
+            case MetricKind.Battery:
+                EnsureBatterySupported();
+                break;
+
+            case MetricKind.Brightness:
+                EnsureBrightnessSupported();
+                break;
+
             case MetricKind.Bluetooth:
             case MetricKind.Wifi:
                 if (_bluetoothUnsupported || _wifiUnsupported)
@@ -443,6 +459,48 @@ public sealed class SamplingService : ISamplingService
             default:
                 break;
         }
+    }
+
+    /// <summary>
+    /// 探测本机是否存在系统电池：台式机等无电池机器属能力缺失，抛给宿主禁用电池列。
+    /// 只有 GetSystemPowerStatus 本身失败（这一拍读不到）才不下结论。
+    /// </summary>
+    private void EnsureBatterySupported()
+    {
+        // 电池不设永久缺失标记：笔记本可拆卸电池热插入后应当立刻恢复，探测本身只是一次
+        // GetSystemPowerStatus 调用，重试成本可以忽略。
+        if (ProbeBattery() != MetricAvailability.Unavailable)
+        {
+            return;
+        }
+
+        MarkUnsupported([MetricKind.Battery]);
+        throw new MonitoringNotSupportedException([MetricKind.Battery], "本机没有系统电池（台式机）。");
+    }
+
+    /// <summary>
+    /// 探测系统亮度控制能力：WMI 类/命名空间缺失，或当前没有任何亮度实例（典型为台式机、
+    /// 仅外接显示器）都属能力缺失，抛给宿主隐藏亮度列；这一拍查询失败（Unknown）不算。
+    /// </summary>
+    private void EnsureBrightnessSupported()
+    {
+        if (_brightnessUnsupported)
+        {
+            throw new MonitoringNotSupportedException(
+                [MetricKind.Brightness],
+                @"当前系统缺少 WMI 亮度控制提供程序（root\WMI:WmiMonitorBrightness）。");
+        }
+
+        (_, MetricAvailability availability) = ProbeBrightness();
+        if (availability != MetricAvailability.Unavailable)
+        {
+            return;
+        }
+
+        MarkUnsupported([MetricKind.Brightness]);
+        throw new MonitoringNotSupportedException(
+            [MetricKind.Brightness],
+            "本机没有可调节的系统亮度（典型为台式机或仅外接显示器）。");
     }
 
     /// <summary>查询某项监控能力是否受当前系统支持；不抛异常，供界面直接绑定。</summary>
@@ -982,15 +1040,27 @@ public sealed class SamplingService : ISamplingService
         }
     }
 
-    private static (float? Percent, bool Charging) ReadBattery()
+    private (float? Percent, bool Charging) ReadBattery()
     {
         if (SystemApi.GetSystemPowerStatus(out SystemApi.SystemPowerStatus status) == 0)
         {
             return (null, false);
         }
 
-        bool noBattery = status.BatteryFlag == 128 || status.BatteryLifePercent == 255;
-        if (noBattery)
+        // BatteryFlag 128（NoSystemBattery）是"本机没有电池"，属能力缺失：标记一次并通知宿主，
+        // 电池列随之隐藏、设置开关置灰；之后不再当"这一拍读不到"处理。
+        if (status.BatteryFlag == 128)
+        {
+            if (_batteryAvailability != MetricAvailability.Unavailable)
+            {
+                MarkUnsupported([MetricKind.Battery]);
+            }
+
+            return (null, false);
+        }
+
+        // BatteryLifePercent 255 只是"百分比暂时未知"，下一拍可能就有值，不能据此判能力缺失。
+        if (status.BatteryLifePercent == 255)
         {
             return (null, false);
         }
@@ -1058,7 +1128,7 @@ public sealed class SamplingService : ISamplingService
     }
 
     /// <summary>
-    /// 按固定间隔重做硬件能力探测（音量端点、亮度 WMI、无线电），界面据此隐藏列并置灰开关。
+    /// 按固定间隔重做硬件能力探测（电池、音量端点、亮度 WMI、无线电），界面据此隐藏列并置灰开关。
     /// 只在后台采样线程调用：WMI 与 WinRT 探测都不该出现在 UI 线程上。
     /// </summary>
     private void RefreshAvailabilityIfDue()
@@ -1073,12 +1143,11 @@ public sealed class SamplingService : ISamplingService
         Interlocked.Exchange(ref _lastAvailabilityProbeTicks, now);
 
         // 探测本身不持锁：WMI/无线电可能耗时，不能挡住界面读缓存值。
+        MetricAvailability battery = ProbeBattery();
         MetricAvailability volume = AudioEndpointApi.HasRenderEndpoint
             ? MetricAvailability.Available
             : MetricAvailability.Unavailable;
-        MetricAvailability brightness = ReadBrightness() is not null
-            ? MetricAvailability.Available
-            : MetricAvailability.Unavailable;
+        MetricAvailability brightness = ProbeBrightness().Availability;
         (bool? bluetoothOn, bool? wifiOn) = ReadRadios();
         MetricAvailability bluetooth = bluetoothOn.HasValue
             ? MetricAvailability.Available
@@ -1090,6 +1159,7 @@ public sealed class SamplingService : ISamplingService
         bool changed = false;
         lock (_valueGate)
         {
+            changed |= SetAvailability(ref _batteryAvailability, battery);
             changed |= SetAvailability(ref _volumeAvailability, volume);
             changed |= SetAvailability(ref _brightnessAvailability, brightness);
             changed |= SetAvailability(ref _bluetoothAvailability, bluetooth);
@@ -1123,35 +1193,103 @@ public sealed class SamplingService : ISamplingService
             ? (volume, muted)
             : (null, null);
 
-    /// <summary>读取当前屏幕亮度（0~1）；WMI 无亮度实例（典型为台式机外接显示器）时为 null。</summary>
-    private double? ReadBrightness()
+    /// <summary>
+    /// 探测电池能力：无系统电池（BatteryFlag = 128）为能力缺失；GetSystemPowerStatus 本身失败
+    /// 只算"这一拍读不到"（Unknown），不下结论。
+    /// </summary>
+    private static MetricAvailability ProbeBattery()
     {
-        try
+        if (SystemApi.GetSystemPowerStatus(out SystemApi.SystemPowerStatus status) == 0)
         {
-            // 复用同一个 searcher：WMI 的每拍查询仍要走一次，但省掉对象构造与元数据解析。
-            _brightnessSearcher ??= new ManagementObjectSearcher(
-                "root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
-            using ManagementObjectCollection results = _brightnessSearcher.Get();
-            foreach (ManagementBaseObject item in results)
-            {
-                using (item)
-                {
-                    if (item["CurrentBrightness"] is { } raw)
-                    {
-                        double percent = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
-                        return Math.Clamp(percent / 100.0, 0, 1);
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // 提供程序缺失或对象已失效：丢掉缓存的 searcher，下一拍重建，避免一直复用坏对象。
-            _brightnessSearcher?.Dispose();
-            _brightnessSearcher = null;
+            return MetricAvailability.Unknown;
         }
 
-        return null;
+        // BatteryFlag 128 = NoSystemBattery；255 = 状态未知，不能据此判能力缺失。
+        return status.BatteryFlag == 128
+            ? MetricAvailability.Unavailable
+            : MetricAvailability.Available;
+    }
+
+    /// <summary>
+    /// 探测亮度控制能力并顺便返回当前值：
+    /// 读到值 = 可用；类可查询但没有实例 = 不可用（本机无亮度控制，显示器拓扑变化后可恢复）；
+    /// WMI 类/命名空间不存在 = 不可用且永久标记（平台级缺失，重探也不会成功）；
+    /// 其它异常（提供程序忙、对象失效）= 未知，丢掉缓存的 searcher 下一拍重建。
+    /// </summary>
+    private (double? Value, MetricAvailability Availability) ProbeBrightness()
+    {
+        if (_brightnessUnsupported)
+        {
+            return (null, MetricAvailability.Unavailable);
+        }
+
+        // searcher 会被采集线程、30 秒重探线程与宿主的 EnsureFeatureSupported 同时访问。
+        lock (_brightnessGate)
+        {
+            try
+            {
+                // 复用同一个 searcher：WMI 的每拍查询仍要走一次，但省掉对象构造与元数据解析。
+                _brightnessSearcher ??= new ManagementObjectSearcher(
+                    "root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
+                using ManagementObjectCollection results = _brightnessSearcher.Get();
+                foreach (ManagementBaseObject item in results)
+                {
+                    using (item)
+                    {
+                        if (item["CurrentBrightness"] is { } raw)
+                        {
+                            double percent = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                            return (Math.Clamp(percent / 100.0, 0, 1), MetricAvailability.Available);
+                        }
+                    }
+                }
+
+                // 类存在但没有实例：本机没有可调亮度的内置屏（典型为台式机或仅外接显示器）。
+                return (null, MetricAvailability.Unavailable);
+            }
+            catch (ManagementException ex) when (IsMissingWmiProvider(ex))
+            {
+                // WMI 类或命名空间根本不存在：系统层面没有亮度提供程序，之后不再重探。
+                _brightnessUnsupported = true;
+                _brightnessSearcher?.Dispose();
+                _brightnessSearcher = null;
+                return (null, MetricAvailability.Unavailable);
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // 运行环境不支持 System.Management（被裁剪等），同属能力缺失。
+                _brightnessUnsupported = true;
+                _brightnessSearcher?.Dispose();
+                _brightnessSearcher = null;
+                return (null, MetricAvailability.Unavailable);
+            }
+            catch
+            {
+                // 提供程序缺失或对象已失效：丢掉缓存的 searcher，下一拍重建，避免一直复用坏对象。
+                _brightnessSearcher?.Dispose();
+                _brightnessSearcher = null;
+                return (null, MetricAvailability.Unknown);
+            }
+        }
+    }
+
+    /// <summary>WMI 类/命名空间/对象不存在：属于"本机没有这项能力"，而不是这一拍读失败。</summary>
+    private static bool IsMissingWmiProvider(ManagementException ex)
+        => ex.ErrorCode is ManagementStatus.InvalidClass
+            or ManagementStatus.InvalidNamespace
+            or ManagementStatus.NotFound;
+
+    /// <summary>读取当前屏幕亮度（0~1）；无亮度实例或读取失败时为 null，界面显示"—"。</summary>
+    private double? ReadBrightness()
+    {
+        (double? value, MetricAvailability availability) = ProbeBrightness();
+        if (availability == MetricAvailability.Unavailable)
+        {
+            // 首次确认不可用时通知宿主隐藏亮度列；状态不变则不会重复触发。
+            MarkUnsupported([MetricKind.Brightness]);
+        }
+
+        return value;
     }
 
     /// <summary>
@@ -1197,6 +1335,16 @@ public sealed class SamplingService : ISamplingService
             {
                 switch (metric)
                 {
+                    case MetricKind.Battery:
+                        // 不置永久标记：可拆卸电池插回后要能恢复（见 ProbeBattery）。
+                        changed |= SetAvailability(ref _batteryAvailability, MetricAvailability.Unavailable);
+                        break;
+
+                    case MetricKind.Brightness:
+                        // 永久标记由 ProbeBrightness 在平台级缺失时设置，这里只改可用性。
+                        changed |= SetAvailability(ref _brightnessAvailability, MetricAvailability.Unavailable);
+                        break;
+
                     case MetricKind.Bluetooth:
                         _bluetoothUnsupported = true;
                         changed |= SetAvailability(ref _bluetoothAvailability, MetricAvailability.Unavailable);

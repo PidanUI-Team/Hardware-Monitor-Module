@@ -72,11 +72,22 @@ IUnknown 3 + IInspectable 3 + 自身方法；基接口（`IAsyncInfo`、`IIterab
 - 能力探测**不在构造期执行**（WMI / WinRT 探测会拖慢宿主启动），由后台采样线程每 30 秒重探一次，
   结果变化时抛 `AvailabilityChanged`（后台线程，订阅方自己切 UI 线程）。
 - **能力缺失**与**读失败**必须分开表达：
-  - 缺失：系统没有 Radios 契约（`REGDB_E_CLASSNOTREG` / `E_NOINTERFACE`）、缺 `combase.dll`
-    激活入口、WinRT 初始化失败 → 抛 `MonitoringNotSupportedException`（`Metrics` 带受影响指标）。
-  - 读失败：硬件不存在、服务卡死、超时 → 返回 `null`/“—”，下一拍还能恢复，不抛。
-- `SamplingService` 收到缺失异常后置为永久不可用并触发 `AvailabilityChanged`，之后不再重试；
-  宿主要主动检测可用 `EnsureFeatureSupported(MetricKind)`（抛）/ `IsFeatureSupported(MetricKind)`（查询）。
+  - 缺失：系统层面没有这项能力 → 抛 `MonitoringNotSupportedException`（`Metrics` 带受影响指标）。
+  - 读失败：硬件暂时不存在、服务卡死、超时 → 返回 `null`/“—”，下一拍还能恢复，不抛。
+- 各指标的缺失判据：
+  - 电池：`BatteryFlag == 128`（`NoSystemBattery`，台式机）；`BatteryLifePercent == 255` 只是
+    “百分比未知”，不算缺失。
+  - 亮度：`root\WMI` 的 `WmiMonitorBrightness` 类/命名空间不存在（`InvalidClass` /
+    `InvalidNamespace`），或类存在但没有任何实例（台式机、仅外接显示器）。
+  - 蓝牙 / Wi‑Fi：没有 Radios 契约（`REGDB_E_CLASSNOTREG` / `E_NOINTERFACE`）、缺 `combase.dll`
+    激活入口、WinRT 初始化失败。
+- **永久缺失 vs 可恢复不可用**：只有平台级缺失（WMI 类/命名空间缺失、无 Radios 契约）才置
+  `_xxxUnsupported` 永久标记、之后不再重探；电池缺失与“亮度有类无实例”只置 `Unavailable`，
+  由 30 秒重探恢复（可拆卸电池插回、显示器拓扑变化）。
+- 电池不参与「已启用且可用」门控：每拍都读一次 `GetSystemPowerStatus`（微秒级），否则电池热插入
+  要等 30 秒才恢复；`ReadBattery` 在 `Unavailable` 时也不会重复发通知。
+- 宿主主动检测用 `EnsureFeatureSupported(MetricKind)`（抛）/ `IsFeatureSupported(MetricKind)`（查询）。
+  注意这两个入口会真的做一次探测（亮度是 WMI 查询，实测首次约 200 ms），不要放在每帧刷新路径里。
 
 ## 5. 采样与线程
 

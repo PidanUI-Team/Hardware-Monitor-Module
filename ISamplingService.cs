@@ -68,8 +68,8 @@ public interface ISamplingService : IDisposable
     (double DownloadBytesPerSecond, double UploadBytesPerSecond) GetNetworkRate();
 
     /// <summary>
-    /// 硬件是否支持该监控项：音量无音频输出端点、亮度无可用显示控制、蓝牙/Wi-Fi 无对应无线电时为 false，
-    /// 界面据此隐藏该列并把设置开关置灰；其余指标恒为 true（电池由界面按 GetBattery 判定）。
+    /// 硬件是否支持该监控项：无系统电池（台式机）、无音频输出端点、无可调亮度（台式机/仅外接显示器）、
+    /// 蓝牙/Wi-Fi 无对应无线电时为 false，界面据此隐藏该列并把设置开关置灰；其余指标恒为 true。
     /// 探测在后台按间隔重做，尚未探测成功（Unknown）时按可用返回，不会因一次探测失败把功能永久藏起来。
     /// </summary>
     bool IsMetricAvailable(MetricKind kind);
