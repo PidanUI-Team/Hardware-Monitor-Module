@@ -75,6 +75,15 @@ public interface ISamplingService : IDisposable
     bool IsMetricAvailable(MetricKind kind);
 
     /// <summary>
+    /// 主动检测某项监控能力：当前系统不具备时抛 <see cref="MonitoringNotSupportedException"/>，
+    /// 由宿主决定如何降级（例如禁用对应监控列）。"读不到"不算能力缺失，不会抛。
+    /// </summary>
+    void EnsureFeatureSupported(MetricKind kind);
+
+    /// <summary>查询某项监控能力是否受当前系统支持；不抛异常，适合界面直接绑定。</summary>
+    bool IsFeatureSupported(MetricKind kind);
+
+    /// <summary>
     /// 读取最近一次主音量（0~1）；无音频输出设备或读取失败时为 null，界面据此显示"—"。
     /// 静音时返回的仍是静音前的刻度，需结合 <see cref="GetMuted"/> 判断。
     /// </summary>
