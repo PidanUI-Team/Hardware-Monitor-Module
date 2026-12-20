@@ -2,6 +2,9 @@
 
 一个与界面完全解耦的 Windows 硬件采样类库，可从任意 .NET 10 应用（控制台、WPF、WinForms、后台服务）中引用。模块只负责“读取系统指标并交付快照”，不提供窗口、不读写配置、不写注册表；CPU / GPU 型号名属于静态信息，不随采样快照推送，需要时通过 `IDeviceInfoService` 单独获取。
 
+> 要改这个模块的代码，先读 [AGENTS.md](AGENTS.md)：互操作槽位、能力语义、线程与性能约定都记在那里，本文只讲怎么用。
+
+
 - 目标框架：`net10.0-windows`（不带 Windows SDK 版本号），C# 14
 - 依赖：.NET 基础类库 + NuGet `System.Management`（WMI 亮度查询，依赖反射）；系统 DLL 使用 `kernel32.dll` / `pdh.dll` / `ole32.dll`（CoreAudio 激活）/ `combase.dll`（WinRT 激活）等，CoreAudio 与蓝牙/Wi‑Fi 的 WinRT 接口都走裸指针 vtable 调用，不引 CsWinRT 投影（`Microsoft.Windows.SDK.NET.dll`，约 23.7 MB）
 - 平台：由 .NET 10 运行时决定（Windows 10 及以上）；蓝牙/Wi‑Fi 所需的能力在运行时探测——系统没有 `Windows.Devices.Radios` 契约或缺少 WinRT 激活入口时抛 `MonitoringNotSupportedException`，由调用方禁用对应列；当前在 x64 上验证
@@ -28,7 +31,7 @@
 
 GPU 利用率按实例名中的 LUID 归属到 DXGI 硬件适配器，多显卡机器每块卡一个独立值（`GpuUsages`，顺序与 `IDeviceInfoService.GpuNames` 一致）；单卡兼容旧口径可读 `MaxGpuUsage`，它是各卡可用值中的最大值，**所有卡都没有数据时为 `null`，不会伪装成 0%**。**不依赖 NVIDIA 驱动，也不读取温度**。
 
-GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`（真实的空闲态），该拍没有引擎实例的卡返回 `null`，整个计数器不可用时 `GpuUsages` 为空列表，调用方按占位符显示即可。实例名解析直接在 PDH 返回缓冲上切片，`(LUID, 引擎类型)` 聚合表走 `stackalloc`，格式化缓冲逐拍复用——这一路不再有逐实例的字符串、字典与缓冲分配。
+GPU 每拍都刷新，不做跨帧沿用：引擎全部为 0% 的卡返回 `0`（真实的空闲态），该拍没有引擎实例的卡返回 `null`，整个计数器不可用时 `GpuUsages` 为空列表，调用方按占位符显示即可。
 
 `MetricKind`（`Cpu` / `Memory` / `Gpu` / `Disk` / `Battery` / `Network` / `Volume` / `Brightness` / `Bluetooth` / `Wifi`）只是给 UI 组织指标列用的枚举，不属于采样快照字段。
 
@@ -160,17 +163,19 @@ services.AddSingleton<ISamplingService, SamplingService>();
 
 | 文件 | 职责 |
 | --- | --- |
-| `ISamplingService.cs` | 对外契约：事件、周期、拉取接口、生命周期 |
+| `ISamplingService.cs` | 对外契约：事件、周期、拉取接口、能力检测、生命周期 |
 | `SamplingService.cs` | 采样实现：后台定时器、唯一采集核心、各指标读取 |
+| `MonitoringNotSupportedException.cs` | 能力缺失异常（带受影响指标），由宿主捕获后禁用对应列 |
 | `Models/SampleSnapshot.cs` | 快照与事件参数类型 |
 | `Models/MetricKind.cs` | 指标列枚举（供 UI 使用） |
 | `Native/SystemApi.cs` | `kernel32.dll` 系统信息 API 封装 |
 | `Native/AudioEndpointApi.cs` | CoreAudio `IAudioEndpointVolume` 主音量与静音读取（vtable 裸指针调用，端点缓存 5 秒） |
+| `Native/RadioInterop.cs` | 蓝牙 / Wi‑Fi 开关：手写 WinRT 激活（不引 CsWinRT 投影） |
 | `Native/PdhApi.cs` / `PdhGpuProbe.cs` | PDH GPU 利用率查询与按卡解析 |
 | `Native/DxgiApi.cs` | DXGI 适配器枚举（GPU 名称与占用率顺序的公共对齐源） |
-| `AssemblyInfo.cs` | 程序集版本与平台声明 |
+| `AssemblyInfo.cs` | 仅声明支持平台（版本由 csproj 生成） |
 
-系统 API 全部使用源生成的 `[LibraryImport]`，参数尽量用裸指针：`byte[]` + `[Out]` 会在调用后把整块缓冲再拷回托管数组，指针则让 native 直接写进调用方钉住的复用缓冲，不存在拷贝与数组语义错位。COM（DXGI、CoreAudio）一律手写 vtable 裸指针调用，不使用 `ComImport` 内置互操作——`riid`/`out object` 的运行期编组在部分运行时版本下会按值传递或把接口拆错，表现为 `E_NOINTERFACE` 或读到垃圾值。互操作层带防御性校验：COM 句柄/虚表/函数指针非空才调用、PDH 返回缓冲做形状与分配上限校验、实例名指针限界内读取。
+系统 API 统一走 `[LibraryImport]`、COM / WinRT 一律手写 vtable 裸指针调用，缓冲参数用裸指针零拷贝；这些约定的原因、实测槽位表与验证方法见 [AGENTS.md](AGENTS.md) §3。
 
 ## 已知限制
 
